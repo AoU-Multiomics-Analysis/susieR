@@ -81,11 +81,16 @@ check_batch_provenance <- function() {
     identical(a$source$runtime_image, Sys.getenv("SUSIER_RUNTIME_IMAGE", "local")))
   writeLines("changed additional genotypes", opt$additional_genotypes)
   opt$maf <- .1
+  invalid <- tryCatch(makePgenBatchProvenance(opt, "batch1", batch_files, "PLINK test"),
+                      error = identity)
+  stopifnot(inherits(invalid, "error"), grepl("MAF requires Ancestry", conditionMessage(invalid)))
+  opt$variant_list <- opt$sample_list
   b <- makePgenBatchProvenance(opt, "batch1", batch_files, "PLINK test")
   stopifnot(!identical(a$inputs$additional_genotypes$sha256,
                       b$inputs$additional_genotypes$sha256),
     identical(b$settings$maf, .1), identical(a$inputs$covariates, b$inputs$covariates),
-    identical(b$settings$variant_filter_mode, "none"))
+    identical(b$settings$variant_filter_mode, "variant_list"))
+  opt$variant_list <- NULL
   opt$ancestry <- opt$covariates
   ancestry <- makePgenBatchProvenance(opt, "batch1", batch_files, "PLINK test")
   stopifnot(ancestry$inputs$ancestry$present,
@@ -102,6 +107,7 @@ check_batch_provenance <- function() {
   mac_ancestry <- makePgenBatchProvenance(opt, "batch1", batch_files, "PLINK test")
   stopifnot(identical(mac_ancestry$settings$variant_filter_mode, "mac+ancestry_maf"))
   opt$ancestry <- NULL
+  opt$maf <- 0
   mac_only <- makePgenBatchProvenance(opt, "batch1", batch_files, "PLINK test")
   stopifnot(identical(mac_only$settings$variant_filter_mode, "mac"))
 }
@@ -167,6 +173,7 @@ check_shared_qc_provenance <- function() {
   variants <- makePgenBatchProvenance(opt, "batch1", batch_files, "PLINK test")
   stopifnot(identical(variants$settings$variant_filter_mode, "mac+call_rate+variant_list"))
   opt$variant_list <- opt$ancestry <- NULL
+  opt$maf <- 0
   report$thresholds$mac <- 0L
   save_report(report)
   call_rate_only <- makePgenBatchProvenance(opt, "batch1", batch_files, "PLINK test")
@@ -311,6 +318,21 @@ check_mac_cli_and_validation <- function() {
     runPgenSusieBatch(options)
     stop("Expected the batch to stop", call. = FALSE)
   }, error = identity)
+  for (mode in c("auto", "whole", "rolling", "none")) {
+    invalid <- opt
+    invalid$maf <- 0.1
+    invalid$genotype_cache_mode <- mode
+    error <- failure(invalid)
+    stopifnot(grepl("MAF requires Ancestry", conditionMessage(error)),
+              !file.exists(capture), !dir.exists(opt$output_dir))
+  }
+  for (value in list(-0.1, 0.51, NA_real_, NaN, Inf, "0.1", c(0, 0.1))) {
+    invalid <- opt
+    invalid$maf <- value
+    error <- failure(invalid)
+    stopifnot(grepl("MAF", conditionMessage(error)),
+              !file.exists(capture), !dir.exists(opt$output_dir))
+  }
   report <- opt
   report$genotype_qc_report <- "gs://bucket/qc.json"
   error <- failure(report)

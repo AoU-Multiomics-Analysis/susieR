@@ -88,6 +88,18 @@ run_pgen_sample_selection_tests <- function(repo_dir) {
     expect_identical_value(colnames(se), c("NA", "s1", "001", "s2"))
     stopifnot(SummarizedExperiment::assay(se)["trait1", "NA"] == 3)
   })
+  run_named_test("explicit lists preserve a literal NA ID and one covariate", {
+    explicit <- opt
+    explicit$sample_meta <- file.path(directory, "literal-samples.tsv")
+    explicit$covariates <- file.path(directory, "one-covariate.tsv")
+    writeLines(c("sample_id", "001", "NA", "s1"), explicit$sample_meta)
+    writeLines(c("ID\tNA\t001\ts1", "pc1\t3\t1\t0"), explicit$covariates)
+    data <- LoadData(explicit)
+    expect_identical_value(dim(data$covariates_matrix), c(3L, 1L))
+    expect_identical_value(colnames(makePgenBatchExperiment(data)), c("001", "NA", "s1"))
+    writeLines(c("sample_id", "001", "001", "s1"), explicit$sample_meta)
+    expect_error_message(LoadData(explicit), "SampleList IDs")
+  })
   run_named_test("PGEN metadata keeps parsed IDs without changing sample values", {
     parsed_bed <- file.path(directory, "parsed-phenotypes.bed")
     writeLines(c("#chr\tstart\tend\tphenotype_id\ttrait_only\ts2\tNA\t001\ts1",

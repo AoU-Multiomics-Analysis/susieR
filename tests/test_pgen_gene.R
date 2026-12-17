@@ -253,17 +253,14 @@ run_pgen_gene_tests <- function(repo_dir) {
     readr::write_tsv(tibble(variant = rev(ids[c(1L, 8L, 15L, 20L)])), allowlist)
     fit <- compare_path(maf = 0.49, variant_list = allowlist)
     stopifnot(identical(fit$variant_id, ids[c(1L, 8L, 15L, 20L)]))
-    # The legacy filter drops dimensions when exactly one variant survives.
-    # Preserve its error until the legacy path is changed in a separate task.
-    readr::write_tsv(tibble(variant = ids[[8L]]), allowlist)
+    # A headerless list of one variant must still reach the native fit.
+    writeLines(ids[[8L]], allowlist)
     one_variant <- filterMAF(raw, ancestry, variant_list = allowlist)
-    reference_error <- tryCatch(
-      finemapPhenotype("trait1", se, one_variant, covariates, 200L),
-      error = conditionMessage)
-    adapter_error <- tryCatch(
-      finemapPgenPhenotype("trait1", se, reader, covariates, 200L, "NA",
-                           variant_list = allowlist), error = conditionMessage)
-    stopifnot(is.character(reference_error), identical(adapter_error, reference_error))
+    stopifnot(identical(one_variant, raw[8L, , drop = FALSE]))
+    one_fit <- compare_path(variant_list = allowlist)
+    stopifnot(one_fit$converged, identical(one_fit$variant_id, ids[[8L]]))
+    expect_error_message(finemapPgenPhenotype("trait1", se, reader, covariates,
+      200L, "NA", MAF = 0.1), "requires Ancestry")
     subset_reader <- openPgenReader(paths[[1L]], paths[[2L]], paths[[3L]], phenotype_samples)
     tryCatch(expect_error_message(finemapPgenPhenotype("trait1", se, subset_reader,
       covariates, 200L, "NA", ancestry, 0.1), "complete"),
@@ -488,7 +485,9 @@ run_pgen_gene_tests <- function(repo_dir) {
     readr::write_tsv(invalid_index, aggregate_inputs[[4L]])
     expect_error_message(aggregate_run(), "Invalid numeric column: fine_mapping_seconds")
     negative_index <- batch_index
-    negative_index$data_loading_seconds[[1L]] <- -1
+    # The real timings above are checked with a tolerance. Use exact binary
+    # fractions here so the TSV round trip can check the -1 value exactly.
+    negative_index$data_loading_seconds <- c(-1, 0.125)
     readr::write_tsv(negative_index, aggregate_inputs[[4L]])
     negative_files <- aggregate_run()
     negative_combined <- readr::read_tsv(negative_files[["index"]], show_col_types = FALSE)

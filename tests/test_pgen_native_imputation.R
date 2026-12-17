@@ -203,7 +203,7 @@ run_pgen_native_imputation_tests <- function(repo_dir) {
                              as.integer(retained_order), "all retained native read indices")
     }, finally = closePgenReader(large_reader))
   })
-  run_named_test("ambiguous variant names fail before reading the wrong genotype row", {
+  run_named_test("repeated variant names use the observed values of each selected row", {
     duplicate_files <- file.path(directory, c("duplicate.pgen", "duplicate.pvar", "duplicate.psam"))
     duplicate_writer <- pgenlibr::NewPgenWriter(duplicate_files[[1L]], 6L, 2L,
                                               nonref_flags = FALSE)
@@ -218,7 +218,14 @@ run_pgen_native_imputation_tests <- function(repo_dir) {
     tryCatch({
       duplicated <- readPgenWindow(duplicate_reader, "1", 301L, 301L, as_double = TRUE)
       duplicated <- duplicated[, selected, drop = FALSE]
-      expect_error_message(imputePgenHardcalls(duplicate_reader, duplicated), "ambiguous")
+      expected_duplicate <- rbind(c(1, 0.5, 0), c(1.5, 1, 2))
+      dimnames(expected_duplicate) <- dimnames(duplicated)
+      observed <- observe_native(imputePgenHardcalls(duplicate_reader, duplicated))
+      expect_identical_value(observed$value, expected_duplicate, "independent row means")
+      stopifnot(length(observed$calls) == 0L)
+      # Only the second physical variant passed MAF.
+      expect_identical_value(imputePgenHardcalls(duplicate_reader, duplicated[2, , drop = FALSE]),
+                             expected_duplicate[2, , drop = FALSE])
     }, finally = closePgenReader(duplicate_reader))
   })
   run_named_test("native imputation closes temporary handles after an error", {

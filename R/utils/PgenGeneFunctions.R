@@ -1,5 +1,5 @@
-# Impute after the existing hardcall filters and fit sample selection. ReadList
-# uses stored dosages; this path expects integer-valued hardcall dosages.
+# Re-read missing rows after MAF filtering on the final sample set. Both
+# the raw fit input and this native imputation use stored dosages.
 imputePgenHardcalls <- function(reader, mat, missing_value = -1) {
   if (!inherits(reader, "PgenReader") || isTRUE(reader$closed)) {
     stop("Native imputation requires an open PgenReader", call. = FALSE)
@@ -19,14 +19,17 @@ imputePgenHardcalls <- function(reader, mat, missing_value = -1) {
 
   variant_ids <- rownames(mat)[missing_rows]
   metadata_ids <- reader$variants$variant_id
-  if (anyDuplicated(metadata_ids[metadata_ids %in% variant_ids])) {
-    stop("Native imputation has ambiguous duplicate variant keys", call. = FALSE)
-  }
   variant_indices <- match(variant_ids, metadata_ids)
   sample_indices <- match(colnames(mat), reader$raw_sample_ids)
   if (anyNA(variant_indices) || anyNA(sample_indices) ||
       anyDuplicated(colnames(mat)) || !length(sample_indices)) {
     stop("Native imputation sample or variant IDs do not match the PGEN", call. = FALSE)
+  }
+  if (anyDuplicated(metadata_ids[metadata_ids %in% variant_ids])) {
+    # After MAF filtering, a repeated label cannot identify the original
+    # physical record. The selected matrix already has its exact dosages.
+    message("Imputing repeated PGEN variant labels from the selected rows")
+    return(impute_matrix_rowmean(mat, missing_value))
   }
   sorted_samples <- sort(sample_indices)
   sample_order <- match(sample_indices, sorted_samples)
@@ -139,6 +142,8 @@ finemapPgenPhenotype <- function(phenotype_id, se, reader, covariates,
     if (loading && !is.null(timing_callback)) timing_callback("data_loading", "failed")
   }, add = TRUE)
   .pgenGeneId(phenotype_id, "phenotype_id")
+  # Validate the legacy option at the API boundary. Fits always use NA.
+  .validatePgenMissingCode(missing_code)
   metadata <- as.data.frame(SummarizedExperiment::rowData(se)) |>
     dplyr::filter(.data$phenotype_id == .env$phenotype_id)
   if (nrow(metadata) != 1L) {
@@ -149,7 +154,7 @@ finemapPgenPhenotype <- function(phenotype_id, se, reader, covariates,
       cis_distance != floor(cis_distance)) {
     stop("cis_distance must be a nonnegative integer", call. = FALSE)
   }
-  needs_full_cohort_maf <- is.null(variant_list) && !is.null(ancestry_data) && MAF > 0
+  needs_full_cohort_maf <- requiresAncestryMaf(MAF, ancestry_data, variant_list)
   if (needs_full_cohort_maf &&
       (length(reader$sample_ids) != reader$raw_sample_count ||
        !setequal(reader$sample_ids, reader$raw_sample_ids))) {
@@ -182,8 +187,7 @@ finemapPgenPhenotype <- function(phenotype_id, se, reader, covariates,
             length(feature_samples), " selected samples")
   }
   raw <- readPgenWindow(reader, metadata$chromosome[[1L]], max(1, start), end,
-                        as_double = TRUE,
-                        missing_code = if (is.null(additional_genotypes)) "NA" else missing_code,
+                        as_double = TRUE, use_dosages = TRUE, missing_code = "NA",
                         meanimpute = native_first, sample_ids = feature_samples)
   message("PGEN window dimensions: ", nrow(raw), " variants x ", ncol(raw), " samples")
   filtered <- filterMAF(raw, ancestry_data, MAF_threshold = MAF, variant_list = variant_list)
@@ -300,10 +304,7 @@ runPgenGene <- function(gene_id, outcomes, reader, output_root, base_seed,
       anyNA(outcome_ids) || any(!nzchar(outcome_ids)) || anyDuplicated(outcome_ids)) {
     stop("outcomes must be a nonempty named list with unique outcome IDs", call. = FALSE)
   }
-  if (!is.character(missing_code) || length(missing_code) != 1L ||
-      is.na(missing_code) || !missing_code %in% c("NA", "-1")) {
-    stop("missing_code must be \"NA\" or \"-1\"", call. = FALSE)
-  }
+  .validatePgenMissingCode(missing_code)
   if (!is.list(provenance)) stop("provenance must be a list", call. = FALSE)
   seeds <- vapply(outcome_ids, function(id) geneOutcomeSeed(base_seed, gene_id, id), integer(1))
   for (id in outcome_ids) {

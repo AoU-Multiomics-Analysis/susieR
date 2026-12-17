@@ -23,9 +23,9 @@ These inputs are shared across the main fine-mapping workflows.
 
 | Input | Description |
 |---|---|
-| `MAF` | Optional float MAF cutoff for variants. Defaults to `0`. Requires `AncestryMetadata` when greater than `0`. MAF is calculated per population and a variant must pass the cutoff in at least one population. Individuals not assigned to any population are excluded from the MAF calculation. |
-| `AncestryMetadata` | Ancestry metadata file. Requires a column named `ancestry_pred_oth` for population assignment. |
-| `VariantList` | Single-column file of variants formatted as `chr_pos_ref_alt`. Restricts analysis to listed variants and takes precedence over `MAF` filtering. |
+| `MAF` | The default is `0`. A positive threshold requires `AncestryMetadata` unless you supply `VariantList`. A variant must exceed the threshold in at least one population. Samples without a population assignment do not contribute to the calculation. |
+| `AncestryMetadata` | Supply unique sample IDs in `research_id` and population assignments in `ancestry_pred_other`. |
+| `VariantList` | Supply one variant ID per line in `chr_pos_ref_alt` format. The optional header can be `variant`, `variants`, `variant_id`, `id`, or `snp`, in any letter case. The list takes precedence over `MAF` filtering. |
 
 ## Checkpointed Window Inputs
 

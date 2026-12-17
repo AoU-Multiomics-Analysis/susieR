@@ -485,7 +485,9 @@ run_pgen_gene_tests <- function(repo_dir) {
     readr::write_tsv(invalid_index, aggregate_inputs[[4L]])
     expect_error_message(aggregate_run(), "Invalid numeric column: fine_mapping_seconds")
     negative_index <- batch_index
-    negative_index$data_loading_seconds[[1L]] <- -1
+    # The real timings above are checked with a tolerance. Use exact binary
+    # fractions here so the TSV round trip can check the -1 value exactly.
+    negative_index$data_loading_seconds <- c(-1, 0.125)
     readr::write_tsv(negative_index, aggregate_inputs[[4L]])
     negative_files <- aggregate_run()
     negative_combined <- readr::read_tsv(negative_files[["index"]], show_col_types = FALSE)

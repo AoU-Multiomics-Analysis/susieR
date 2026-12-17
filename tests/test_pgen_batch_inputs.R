@@ -47,7 +47,7 @@ check_batch_provenance <- function() {
     writeLines(role, path)
     path
   }), roles)
-  opt <- c(opt, list(maf = 0, cis_distance = 100L, missing_code = "NA",
+  opt <- c(opt, list(maf = 0, mac = 0, cis_distance = 100L,
     base_seed = 82L, select_top_phenotype_per_cluster = FALSE,
     top_phenotype_pvalue_column = "qval", plink_memory_mb = 1024L))
   batch_files <- unlist(opt[c("pgen", "pvar", "psam")], use.names = FALSE)
@@ -72,7 +72,7 @@ check_batch_provenance <- function() {
     identical(a$inputs$pgen$sha256, digest::digest(file = opt$pgen, algo = "sha256")),
     !identical(a$inputs$pgen$sha256, a$inputs$pvar$sha256),
     identical(a$settings$maf, 0), identical(a$settings$cis_distance, 100L),
-    identical(a$settings$missing_code, "NA"), identical(a$settings$base_seed, 82L),
+    !"missing_code" %in% names(a$settings), identical(a$settings$base_seed, 82L),
     !a$settings$select_top_phenotype_per_cluster,
     identical(a$settings$top_phenotype_pvalue_column, "qval"),
     identical(a$source$pipeline$run_pgen_susie_batch.R$sha256,
@@ -124,7 +124,7 @@ check_shared_qc_provenance <- function() {
     writeLines(role, path)
     path
   }), roles)
-  opt <- c(opt, list(maf = 0, mac = 0, cis_distance = 100L, missing_code = "NA",
+  opt <- c(opt, list(maf = 0, mac = 0, cis_distance = 100L,
     base_seed = 82L, select_top_phenotype_per_cluster = FALSE,
     top_phenotype_pvalue_column = "qval", plink_memory_mb = 1024L))
   batch_files <- unlist(opt[c("pgen", "pvar", "psam")], use.names = FALSE)
@@ -278,7 +278,8 @@ check_shared_qc_provenance <- function() {
 check_mac_cli_and_validation <- function() {
   parser <- optparse::OptionParser(option_list = batch_options)
   defaults <- optparse::parse_args(parser, args = character(), print_help_and_exit = FALSE)
-  stopifnot("The MAC filter must be off by default" = identical(defaults$mac, 0))
+  stopifnot(is.null(defaults$mac), is.null(defaults$cis_distance),
+    !"--missing-code" %in% vapply(batch_options, function(option) option@long_flag, character(1)))
   enabled <- optparse::parse_args(parser, args = c("--mac", "5"), print_help_and_exit = FALSE)
   fractional <- optparse::parse_args(parser, args = c("--mac", "1.5"), print_help_and_exit = FALSE)
   stopifnot(identical(enabled$mac, 5), identical(fractional$mac, 1.5))
@@ -300,7 +301,7 @@ check_mac_cli_and_validation <- function() {
     writeLines("fixture", path)
     path
   }), roles)
-  opt <- c(opt, list(missing_code = "NA", output_dir = file.path(directory, "output"),
+  opt <- c(opt, list(mac = 0, output_dir = file.path(directory, "output"),
     cis_distance = 10L, base_seed = 1L, plink_memory_mb = 1024L, maf = 0))
   readr::write_tsv(tibble::tibble(batch_id = "batch1", chromosome = "1", gene_id = "gene1",
     outcome_id = "p1", phenotype_id = "p1", phenotype_pos = 100L,
@@ -318,6 +319,14 @@ check_mac_cli_and_validation <- function() {
     runPgenSusieBatch(options)
     stop("Expected the batch to stop", call. = FALSE)
   }, error = identity)
+  for (name in c("mac", "cis_distance")) {
+    incomplete <- opt
+    incomplete[[name]] <- NULL
+    error <- failure(incomplete)
+    flag <- paste0("--", gsub("_", "-", name))
+    stopifnot(grepl(paste(flag, "is required"), conditionMessage(error), fixed = TRUE),
+              !file.exists(capture), !dir.exists(opt$output_dir))
+  }
   for (mode in c("auto", "whole", "rolling", "none")) {
     invalid <- opt
     invalid$maf <- 0.1
@@ -355,14 +364,14 @@ check_mac_cli_and_validation <- function() {
     stopifnot(inherits(error, "error"), grepl("MAC", conditionMessage(error)),
       !file.exists(capture), !dir.exists(opt$output_dir))
   }
-  for (value in list(NULL, 0, 5)) {
+  for (value in c(0, 5)) {
     current <- opt
     current$mac <- value
     error <- failure(current)
     stopifnot(grepl("PLINK multi-region extraction failed", conditionMessage(error)),
       file.exists(capture))
     arguments <- readLines(capture)
-    if (is.null(value) || value == 0) {
+    if (value == 0) {
       stopifnot(!"--mac" %in% arguments, !"--nonfounders" %in% arguments)
     } else {
       index <- match("--mac", arguments)

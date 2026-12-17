@@ -15,20 +15,19 @@ workflow SusieR2 {
     File PhenotypeBed
     File QtlResults
     File Covariates
+    Int MAC
+    Int BatchSize
+    Int CisDistance
     File? SampleList
-    String LegacyMissingCode
     File? GeneMap
     File? Ancestry
     File? VariantList
     File? AdditionalGenotypes
-    Int BatchSize = 50
-    Int CisDistance = 1000000
     Int BaseSeed = 1
     Boolean MemoryDebug = false
     String GenotypeCacheMode = "auto"
     Float GenotypeCacheMemoryGB = 0.0
     Float MAF = 0.0
-    Int MAC = 0
     Float MinCallRate = 0.95
     Boolean SelectTopPhenotypePerCluster = false
     String TopPhenotypePvalueColumn = "qval"
@@ -50,6 +49,44 @@ workflow SusieR2 {
 
   call PlanPgenSusie {
     input:
+      # These strings are output metadata only. The tasks that open files
+      # receive their own typed File inputs for localization.
+      parameter_rows = [
+        ["PgenManifest", "~{PgenManifest}"],
+        ["PhenotypeBed", "~{PhenotypeBed}"],
+        ["QtlResults", "~{QtlResults}"],
+        ["Covariates", "~{Covariates}"],
+        ["MAC", "~{MAC}"],
+        ["BatchSize", "~{BatchSize}"],
+        ["CisDistance", "~{CisDistance}"],
+        ["SampleList", if defined(SampleList) then "~{select_first([SampleList])}" else "<unset>"],
+        ["GeneMap", if defined(GeneMap) then "~{select_first([GeneMap])}" else "<unset>"],
+        ["Ancestry", if defined(Ancestry) then "~{select_first([Ancestry])}" else "<unset>"],
+        ["VariantList", if defined(VariantList) then "~{select_first([VariantList])}" else "<unset>"],
+        ["AdditionalGenotypes", if defined(AdditionalGenotypes) then "~{select_first([AdditionalGenotypes])}" else "<unset>"],
+        ["BaseSeed", "~{BaseSeed}"],
+        ["MemoryDebug", "~{MemoryDebug}"],
+        ["GenotypeCacheMode", "~{GenotypeCacheMode}"],
+        ["GenotypeCacheMemoryGB", "~{GenotypeCacheMemoryGB}"],
+        ["MAF", "~{MAF}"],
+        ["MinCallRate", "~{MinCallRate}"],
+        ["SelectTopPhenotypePerCluster", "~{SelectTopPhenotypePerCluster}"],
+        ["TopPhenotypePvalueColumn", "~{TopPhenotypePvalueColumn}"],
+        ["DockerImage", "~{DockerImage}"],
+        ["Cpu", "~{Cpu}"],
+        ["Threads", "~{Threads}"],
+        ["BatchMemoryGB", "~{BatchMemoryGB}"],
+        ["BatchDiskGB", "~{BatchDiskGB}"],
+        ["PlinkMemoryMB", "~{PlinkMemoryMB}"],
+        ["PlanMemoryGB", "~{PlanMemoryGB}"],
+        ["PlanDiskGB", "~{PlanDiskGB}"],
+        ["QcMemoryGB", "~{QcMemoryGB}"],
+        ["QcDiskGB", "~{QcDiskGB}"],
+        ["AggregateMemoryGB", "~{AggregateMemoryGB}"],
+        ["AggregateDiskGB", "~{AggregateDiskGB}"],
+        ["PreemptibleAttempts", "~{PreemptibleAttempts}"],
+        ["MaxRetries", "~{MaxRetries}"]
+      ],
       pgen_manifest = PgenManifest,
       phenotype_bed = PhenotypeBed,
       qtl_results = QtlResults,
@@ -137,7 +174,6 @@ workflow SusieR2 {
         qtl_results = QtlResults,
         covariates = Covariates,
         sample_list = SampleList,
-        missing_code = LegacyMissingCode,
         ancestry = Ancestry,
         variant_list = VariantList,
         additional_genotypes = AdditionalGenotypes,
@@ -213,6 +249,7 @@ workflow SusieR2 {
     Array[File] BatchLogs = RunPgenSusieBatch.TaskStdout
     Array[File] BatchErrors = RunPgenSusieBatch.TaskStderr
     Array[File] PlinkLogs = flatten(PreparePgenBatches.PlinkLogs)
+    File ParameterLog = PlanPgenSusie.ParameterLog
     File PlanLog = PlanPgenSusie.TaskStderr
     File AggregateLog = AggregatePgenSusie.TaskStderr
   }
@@ -220,13 +257,14 @@ workflow SusieR2 {
 
 task PlanPgenSusie {
   input {
+    Array[Array[String]] parameter_rows
     File pgen_manifest
     File phenotype_bed
     File qtl_results
     File? gene_map
     Int batch_size
     Int cis_distance
-    Int mac = 0
+    Int mac
     Float min_call_rate = 0.95
     Boolean select_top_phenotype_per_cluster
     String top_phenotype_pvalue_column
@@ -302,6 +340,21 @@ task PlanPgenSusie {
       fi
     done
     require_readable "${worklists[@]}" "${phenotype_beds[@]}"
+    echo 'WRITE workflow parameters to plan/parameters.tsv'
+    parameter_tsv='~{write_tsv(parameter_rows)}'
+    require_readable "$parameter_tsv"
+    # Reject embedded tabs and line breaks that would change the table shape.
+    awk -F '\t' -v rows=~{length(parameter_rows)} '
+      BEGIN { print "parameter\tvalue" }
+      NF != 2 || /\r/ || seen[$1]++ { invalid=1 }
+      { print }
+      END {
+        if (invalid || NR != rows) {
+          print "ERROR invalid workflow parameter table" > "/dev/stderr"
+          exit 1
+        }
+      }
+    ' "$parameter_tsv" > plan/parameters.tsv
     echo 'COMPLETE PGEN batch planning'
   >>>
   output {
@@ -313,6 +366,7 @@ task PlanPgenSusie {
     Array[Int] ChromosomeIndices = read_json("plan/batch_chromosome_indices.json")
     File ExpectedOutcomes = "plan/expected_outcomes.tsv"
     File BatchIndex = "plan/batch_index.tsv"
+    File ParameterLog = "plan/parameters.tsv"
     File NormalizedManifest = "plan/chromosome_pgens.tsv"
     File UniquePgenManifest = "plan/unique_pgens.tsv"
     Array[Int] BatchPgenIndices = read_json("plan/batch_pgen_indices.json")
@@ -338,7 +392,7 @@ task PreparePgenBatches {
     File psam
     Array[File] worklists
     Int cis_distance
-    Int mac = 0
+    Int mac
     Float min_call_rate = 0.95
     Int plink_memory_mb
     String docker_image
@@ -443,14 +497,13 @@ task RunPgenSusieBatch {
     File qtl_results
     File covariates
     File? sample_list
-    String missing_code
     File? ancestry
     File? variant_list
     File? additional_genotypes
     File? genotype_qc_report
     Int cis_distance
     Float maf
-    Int mac = 0
+    Int mac
     Int base_seed
     Boolean memory_debug
     String genotype_cache_mode
@@ -493,7 +546,6 @@ task RunPgenSusieBatch {
       --phenotype-bed '~{sub(phenotype_bed, "'", "'\"'\"'")}'
       --qtl-results '~{sub(qtl_results, "'", "'\"'\"'")}'
       --covariates '~{sub(covariates, "'", "'\"'\"'")}'
-      '--missing-code=~{sub(missing_code, "'", "'\"'\"'")}'
       --cis-distance '~{cis_distance}'
       --maf '~{maf}'
       '--mac=~{mac}'

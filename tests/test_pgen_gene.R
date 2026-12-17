@@ -79,7 +79,7 @@ run_pgen_gene_tests <- function(repo_dir) {
       phenotype_id = quoted_phenotype, se = quoted_se,
       covariates = matrix(numeric(), nrow = 1L, ncol = 0L),
       cis_distance = 5L, region = "1:1-6")), quoted_outcome)
-    expect_error_message(runPgenGene(quoted_gene, quoted_outcomes, NULL, temp, 13L, "NA"),
+    expect_error_message(runPgenGene(quoted_gene, quoted_outcomes, NULL, temp, 13L),
                          "Expected one metadata row")
     prefix <- file.path(temp, "genes", geneArtifactKey(quoted_gene), geneArtifactKey(quoted_gene))
     index <- readr::read_tsv(paste0(prefix, ".outcome_index.tsv"),
@@ -166,28 +166,24 @@ run_pgen_gene_tests <- function(repo_dir) {
   covariates <- covariates[rev(phenotype_samples), , drop = FALSE]
   ancestry <- tibble(research_id = as.numeric(samples), ancestry_pred_other = "eur")
   # Compare the complete fitted object, including all native numerical fields.
-  compare_path <- function(trait = "trait1", policy = "NA", maf = 0,
+  compare_path <- function(trait = "trait1", reference_calls = raw, maf = 0,
                            variant_list = NULL, additional = NULL, cov = covariates,
                            input_se = se, distance = 200L, tabix = FALSE) {
     meta <- as.data.frame(SummarizedExperiment::rowData(input_se))
     pos <- meta$phenotype_pos[meta$phenotype_id == trait]
-    gt <- raw[positions >= max(1L, pos - distance) & positions <= pos + distance, , drop = FALSE]
-    # Native imputation is independent of the legacy missing sentinel. Use the
-    # NA reference so missing calls cannot cancel real ALT counts in filtering.
-    reference_policy <- if (is.null(additional)) "NA" else policy
-    if (reference_policy == "-1") gt[is.na(gt)] <- -1
+    in_window <- positions >= max(1L, pos - distance) & positions <= pos + distance
+    gt <- reference_calls[in_window, , drop = FALSE]
     filtered <- filterMAF(gt, ancestry, MAF_threshold = maf, variant_list = variant_list)
     reference_input <- filtered
     if (tabix) {
-      tsv <- file.path(temp, paste0("dosage-", policy, ".tsv"))
+      tsv <- tempfile("dosage-", tmpdir = temp, fileext = ".tsv")
       dosage <- data.frame(CHROM = "1", POS = positions, REF = "A", ALT = "G") |>
-        bind_cols(as.data.frame(if (reference_policy == "-1") replace(raw, is.na(raw), -1) else raw))
+        bind_cols(as.data.frame(reference_calls))
       data.table::fwrite(dosage, tsv, sep = "\t", quote = FALSE, na = "NA", nThread = 1L)
       reference_input <- Rsamtools::bgzip(tsv, dest = paste0(tsv, ".bgz"), overwrite = TRUE)
       Rsamtools::indexTabix(reference_input, seq = 1L, start = 2L, end = 2L, skip = 1L, zeroBased = FALSE)
     }
-    # The PGEN path now discards all-missing variants under either missing-code
-    # policy. Compare native and R imputation on that same retained variant set.
+    # Compare native and R imputation on the same set of observed variants.
     reference_imputer <- if (is.null(additional)) {
       function(mat, missing_value) {
         keep <- rowSums(!is.na(mat) & mat != missing_value) > 0L
@@ -201,7 +197,7 @@ run_pgen_gene_tests <- function(repo_dir) {
                                   genotype_imputer = reference_imputer)
     expected_rng <- .Random.seed
     set.seed(181L)
-    actual <- finemapPgenPhenotype(trait, input_se, reader, cov, distance, policy,
+    actual <- finemapPgenPhenotype(trait, input_se, reader, cov, distance,
                                    ancestry_data = ancestry, MAF = maf, variant_list = variant_list,
                                    additional_genotypes = additional)
     expect_identical_value(actual, reference, "complete native fit")
@@ -211,10 +207,10 @@ run_pgen_gene_tests <- function(repo_dir) {
                            formatSusieOutputs(setNames(list(reference), trait), region), "decoded tables")
     actual
   }
-  run_named_test("real PGEN matches raw matrix and Tabix under both missing policies", {
-    for (policy in c("NA", "-1")) {
-      invisible(compare_path(policy = policy))
-      invisible(compare_path(policy = policy, tabix = TRUE, distance = 90L))
+  run_named_test("real PGEN matches matrix and Tabix inputs with NA or -1 calls", {
+    for (calls in list(raw, replace(raw, is.na(raw), -1))) {
+      invisible(compare_path(reference_calls = calls))
+      invisible(compare_path(reference_calls = calls, tabix = TRUE, distance = 90L))
     }
   })
   run_named_test("PGEN fits impute on the first read without repeating R imputation", {
@@ -260,10 +256,10 @@ run_pgen_gene_tests <- function(repo_dir) {
     one_fit <- compare_path(variant_list = allowlist)
     stopifnot(one_fit$converged, identical(one_fit$variant_id, ids[[8L]]))
     expect_error_message(finemapPgenPhenotype("trait1", se, reader, covariates,
-      200L, "NA", MAF = 0.1), "requires Ancestry")
+      200L, MAF = 0.1), "requires Ancestry")
     subset_reader <- openPgenReader(paths[[1L]], paths[[2L]], paths[[3L]], phenotype_samples)
     tryCatch(expect_error_message(finemapPgenPhenotype("trait1", se, subset_reader,
-      covariates, 200L, "NA", ancestry, 0.1), "complete"),
+      covariates, 200L, ancestry_data = ancestry, MAF = 0.1), "complete"),
       finally = closePgenReader(subset_reader))
   })
   run_named_test("additional samples and genotype/response dense fallback retain every field", {
@@ -283,7 +279,7 @@ run_pgen_gene_tests <- function(repo_dir) {
     raw_error <- tryCatch(finemapPhenotype("trait1", na_se, raw, covariates, 200L),
                            error = conditionMessage)
     set.seed(181L)
-    pgen_error <- tryCatch(finemapPgenPhenotype("trait1", na_se, reader, covariates, 200L, "NA"),
+    pgen_error <- tryCatch(finemapPgenPhenotype("trait1", na_se, reader, covariates, 200L),
                             error = conditionMessage)
     expect_identical_value(pgen_error, raw_error, "NA phenotype behavior")
   })
@@ -294,10 +290,10 @@ run_pgen_gene_tests <- function(repo_dir) {
       events[[length(events) + 1L]] <<- c(stage = stage, event = event)
     }
     set.seed(181L)
-    reference <- finemapPgenPhenotype("trait1", se, reader, covariates, 200L, "NA")
+    reference <- finemapPgenPhenotype("trait1", se, reader, covariates, 200L)
     expected_rng <- .Random.seed
     set.seed(181L)
-    timed <- finemapPgenPhenotype("trait1", se, reader, covariates, 200L, "NA",
+    timed <- finemapPgenPhenotype("trait1", se, reader, covariates, 200L,
                                   timing_callback = record_stage)
     expect_identical_value(timed, reference, "timing leaves complete fit unchanged")
     expect_identical_value(.Random.seed, expected_rng, "timing leaves RNG unchanged")
@@ -311,7 +307,7 @@ run_pgen_gene_tests <- function(repo_dir) {
     events <- list()
     invalid_covariates <- cbind(covariates, duplicate_pc = covariates[, "pc"])
     expect_error_message(finemapPgenPhenotype("trait1", se, reader,
-      invalid_covariates, 200L, "NA", timing_callback = record_stage), "singular")
+      invalid_covariates, 200L, timing_callback = record_stage), "singular")
     stopifnot(identical(tail(events, 1L)[[1L]],
                        c(stage = "data_preparation", event = "failed")),
               !any(vapply(events, function(event) event[["stage"]] == "fine_mapping", logical(1))))
@@ -350,7 +346,7 @@ run_pgen_gene_tests <- function(repo_dir) {
         extracted_fits[[length(extracted_fits) + 1L]] <<- fitted
         production_extract(fitted)
       }
-      result <- runPgenGene("gene/α", outcomes, reader, temp, 13L, "NA",
+      result <- runPgenGene("gene/α", outcomes, reader, temp, 13L,
         provenance = list(inputs = list(pgen = list(basename = "fixture.pgen", sha256 = "supplied"))))
     }, finally = {
       extractResults <- production_extract
@@ -433,7 +429,8 @@ run_pgen_gene_tests <- function(repo_dir) {
     position <- readr::read_tsv(result$files[["variant_positions"]], show_col_types = FALSE)
     stopifnot(identical(position$requested_window_start, c(-100, 120, -100)))
     provenance <- jsonlite::read_json(result$files[["provenance"]], simplifyVector = TRUE)
-    stopifnot(identical(provenance$inputs$pgen$sha256, "supplied"),
+    stopifnot(!"missing_code" %in% names(provenance),
+              identical(provenance$inputs$pgen$sha256, "supplied"),
               all(provenance$artifacts$basename %in% basename(result$files)))
     for (column in timing_columns[1:3]) {
       stopifnot(abs(provenance$timing[[column]] - sum(result$index[[column]])) < 1e-6)
@@ -494,23 +491,23 @@ run_pgen_gene_tests <- function(repo_dir) {
     stopifnot(negative_combined$data_loading_seconds[[1L]] == -1,
               identical(negative_combined$data_loading_seconds,
                         negative_index$data_loading_seconds))
-    reversed <- runPgenGene("gene/α", rev(outcomes), reader, file.path(temp, "reverse"), 13L, "NA")
+    reversed <- runPgenGene("gene/α", rev(outcomes), reader, file.path(temp, "reverse"), 13L)
     reverse_fits <- readRDS(reversed$files[["rds"]])
     for (id in names(outcomes)) expect_identical_value(fits[[id]], reverse_fits[[id]], "order-independent fit")
-    single <- runPgenGene("gene/α", outcomes[1L], reader, file.path(temp, "single"), 13L, "NA")
+    single <- runPgenGene("gene/α", outcomes[1L], reader, file.path(temp, "single"), 13L)
     expect_identical_value(fits[[1L]], readRDS(single$files[["rds"]])[[1L]], "single fit")
     # A caller without RNG state must remain without RNG state.
     rm(".Random.seed", envir = .GlobalEnv)
-    invisible(runPgenGene("other gene", outcomes[1L], reader, temp, 13L, "NA"))
+    invisible(runPgenGene("other gene", outcomes[1L], reader, temp, 13L))
     stopifnot(!exists(".Random.seed", envir = .GlobalEnv, inherits = FALSE))
     assign(".Random.seed", rng, envir = .GlobalEnv)
     duplicate <- outcomes
     names(duplicate) <- rep("duplicate", 2L)
-    expect_error_message(runPgenGene("bad", duplicate, reader, temp, 1L, "NA"), "unique")
+    expect_error_message(runPgenGene("bad", duplicate, reader, temp, 1L), "unique")
   })
   run_named_test("zero-CS schemas and old fits remain exportable without quitting", {
     set.seed(191L)
-    fit <- finemapPgenPhenotype("trait1", se, reader, covariates, 200L, "NA")
+    fit <- finemapPgenPhenotype("trait1", se, reader, covariates, 200L)
     fit$sets$cs <- NULL
     fit$sets$cs_index <- integer()
     fit$sets$purity <- fit$sets$purity[0, , drop = FALSE]
@@ -544,7 +541,7 @@ run_pgen_gene_tests <- function(repo_dir) {
     invalid <- outcomes[1L]
     invalid[[1L]]$phenotype_id <- "absent"
     root <- file.path(temp, "failure")
-    expect_error_message(runPgenGene("failed", invalid, reader, root, 13L, "NA"), "absent")
+    expect_error_message(runPgenGene("failed", invalid, reader, root, 13L), "absent")
     prefix <- file.path(root, "genes", geneArtifactKey("failed"), geneArtifactKey("failed"))
     index <- readr::read_tsv(paste0(prefix, ".outcome_index.tsv"), show_col_types = FALSE)
     stopifnot(identical(index$status, "FAILED"), !file.exists(paste0(prefix, ".provenance.json")),
@@ -559,7 +556,7 @@ run_pgen_gene_tests <- function(repo_dir) {
     constant_se <- se
     SummarizedExperiment::assay(constant_se)[1L, ] <- 1
     constant[[1L]]$se <- constant_se
-    expect_error_message(runPgenGene("constant", constant, reader, root, 13L, "NA"), "failed:")
+    expect_error_message(runPgenGene("constant", constant, reader, root, 13L), "failed:")
     prefix <- file.path(root, "genes", geneArtifactKey("constant"), geneArtifactKey("constant"))
     index <- readr::read_tsv(paste0(prefix, ".outcome_index.tsv"), show_col_types = FALSE)
     stages <- c("data_loading_seconds", "data_preparation_seconds", "fine_mapping_seconds")
@@ -582,7 +579,7 @@ run_pgen_gene_tests <- function(repo_dir) {
     production_adapter <- finemapPgenPhenotype
     tryCatch({
       finemapPgenPhenotype <- function(...) incomplete
-      result <- runPgenGene("incomplete", outcomes[1L], reader, temp, 13L, "NA")
+      result <- runPgenGene("incomplete", outcomes[1L], reader, temp, 13L)
       stopifnot(identical(result$index$status, "NONCONVERGED"),
                 identical(result$index$converged, FALSE),
                 all(is.na(result$index[c("data_loading_seconds", "data_preparation_seconds", "fine_mapping_seconds")])),

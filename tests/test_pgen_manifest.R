@@ -96,7 +96,8 @@ run_pgen_manifest_tests <- function(repo_dir = ".") {
     log <- file.path(root, paste0(label, ".log"))
     code <- suppressWarnings(system2(file.path(R.home("bin"), "Rscript"),
       shQuote(c(file.path(scripts_dir, "plan_pgen_susie.R"), "--phenotype-bed", bed,
-        "--qtl-results", qtl, "--cis-distance", "10", args)), stdout = log, stderr = log))
+        "--qtl-results", qtl, "--cis-distance", "10", "--batch-size", "50", "--mac", "0", args)),
+      stdout = log, stderr = log))
     if (is.null(expected_error) && !identical(code, 0L)) {
       stop("Planner CLI failed: ", paste(tail(readLines(log, warn = FALSE), 20L), collapse = "\n"), call. = FALSE)
     }

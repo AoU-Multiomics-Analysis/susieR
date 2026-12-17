@@ -57,7 +57,7 @@ run_mac_extraction_checks <- function() {
     window_start = 900L, window_end = 1100L, region = "chr1:900-1100"), worklist)
   base_args <- c("--pgen", pgen, "--pvar", pvar, "--psam", psam, "--worklist", worklist,
     "--phenotype-bed", bed, "--qtl-results", qtl, "--covariates", covariates,
-    "--missing-code=NA", "--cis-distance", "100", "--plink2", plink)
+    "--cis-distance", "100", "--plink2", plink)
   parser <- optparse::OptionParser(option_list = runner$batch_options)
   runner$LoadData <- function(...) {
     stop(structure(list(message = "Extraction checked before phenotype loading", call = NULL),
@@ -102,11 +102,10 @@ run_mac_extraction_checks <- function() {
   cli_enabled <- extract("cli_enabled", 5L, cli = TRUE)
   stopifnot(identical(cli_enabled, enabled))
 
-  omitted <- extract("omitted")
+  extract("omitted", cli = TRUE, expected_error = "--mac is required")
   zero <- extract("zero", 0L, cli = TRUE)
-  stopifnot("Omitted MAC and --mac 0 must preserve the same extracted data" = identical(omitted, zero),
-    identical(omitted$ids, variants[1:9]),
-    identical(unname(omitted$calls), unname(hardcalls[1:9, , drop = FALSE])))
+  stopifnot("Explicit --mac 0 must disable filtering" = identical(zero$ids, variants[1:9]),
+    identical(unname(zero$calls), unname(hardcalls[1:9, , drop = FALSE])))
   extract("all_removed", 17L, cli = TRUE, expected_error = "No variants remaining")
   passed <- TRUE
   message("Real PLINK MAC extraction checks passed")

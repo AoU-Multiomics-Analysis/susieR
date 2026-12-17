@@ -144,7 +144,7 @@ run_pgen_logging_tests <- function(repo_dir, section = c("all", "capture", "fits
     warnings <- list()
     stdout <- capture.output({
       value <- withCallingHandlers(
-        tryCatch(runPgenGene(gene, inputs, reader, directory, 13L, "NA"), error = identity),
+        tryCatch(runPgenGene(gene, inputs, reader, directory, 13L), error = identity),
         message = function(condition) {
           progress <<- c(progress, sub("\n$", "", conditionMessage(condition)))
           invokeRestart("muffleMessage")

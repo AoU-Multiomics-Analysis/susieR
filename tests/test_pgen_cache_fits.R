@@ -85,7 +85,7 @@ run_pgen_cache_fit_tests <- function(repo_dir) {
     set.seed(259L)
     fit_inputs <<- NULL
     arguments <- list(phenotype_id = id, se = se, reader = reader, covariates = cov,
-                      cis_distance = distance, missing_code = "NA")
+                      cis_distance = distance)
     if (explicit) {
       arguments["genotype_cache"] <- list(cache)
       arguments$cache_outcome_id <- id
@@ -296,7 +296,7 @@ run_pgen_cache_fit_tests <- function(repo_dir) {
     events <- character()
     observer <- function(stage, event) events <<- c(events, paste(stage, event, sep = ":"))
     tryCatch({
-      finemapPgenPhenotype("left", se, reader, covariates, distance, "NA",
+      finemapPgenPhenotype("left", se, reader, covariates, distance,
         timing_callback = observer, genotype_cache = cache)
       expect_identical_value(events, c("data_loading:start", "data_loading:complete",
         "data_preparation:start", "data_preparation:complete",
@@ -414,9 +414,9 @@ run_pgen_cache_fit_tests <- function(repo_dir) {
                            "sample order or covariates differ")
       reordered <- se[, rev(seq_len(ncol(se)))]
       expect_error_message(finemapPgenPhenotype("left", reordered, reader, covariates,
-        distance, "NA", genotype_cache = cache), "sample order or covariates differ")
+        distance, genotype_cache = cache), "sample order or covariates differ")
       expect_error_message(finemapPgenPhenotype("left", se, reader, covariates,
-        distance, "NA", genotype_cache = cache, cache_outcome_id = "distant"),
+        distance, genotype_cache = cache, cache_outcome_id = "distant"),
         "window differs")
       stopifnot(pgenGenotypeCacheSummary(cache)$variants_read == 0)
     }, finally = clearPgenGenotypeCache(cache))
@@ -465,11 +465,11 @@ run_pgen_cache_fit_tests <- function(repo_dir) {
            cis_distance = distance, region = worklist$region[match(id, phenotype_ids)])
     }), phenotype_ids[1:2])
     reference <- runPgenGene("paired", outcomes, reader,
-      file.path(directory, "baseline"), 341L, "NA")
+      file.path(directory, "baseline"), 341L)
     cache <- make_cache("rolling")
     tryCatch({
       actual <- runPgenGene("paired", outcomes, reader,
-        file.path(directory, "cached"), 341L, "NA", genotype_cache = cache)
+        file.path(directory, "cached"), 341L, genotype_cache = cache)
       timing_columns <- names(actual$index)[grepl("_seconds$", names(actual$index))]
       required_timing <- c("data_loading_seconds", "data_preparation_seconds",
                            "fine_mapping_seconds", "outcome_total_seconds")

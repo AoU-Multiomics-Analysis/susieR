@@ -123,15 +123,17 @@ class PgenWdlTests(unittest.TestCase):
         required = {name for name, decl in inputs.items()
                     if decl.expr is None and not decl.type.optional}
         self.assertEqual(required, {'PgenManifest', 'PhenotypeBed', 'QtlResults',
-                                    'Covariates', 'LegacyMissingCode'})
+                                    'Covariates', 'BatchSize', 'CisDistance', 'MAC'})
+        for name in ('BatchSize', 'CisDistance', 'MAC'):
+            self.assertIsInstance(inputs[name].type, WDL.Type.Int)
+        self.assertNotIn('LegacyMissingCode', inputs)
+        self.assertNotIn('missing_code', {decl.name for decl in self.tasks['RunPgenSusieBatch'].inputs})
         chrom_type = next(node.type for node in walk(self.doc.workflow)
                           if isinstance(node, WDL.Tree.Decl) and node.name == 'ChromosomePgens')
         self.assertIsInstance(chrom_type, WDL.Type.Array)
         self.assertEqual(str(chrom_type.item_type), 'ChromosomePgen')
         self.assertEqual({k: str(v) for k, v in chrom_type.item_type.members.items()},
                          {'chromosome': 'String', 'pgen': 'File', 'pvar': 'File', 'psam': 'File'})
-        self.assertIsNone(inputs['LegacyMissingCode'].expr)
-        self.assertEqual(inputs['BatchSize'].expr.eval(WDL.Env.Bindings(), WDL.StdLib.Base('1.0')).value, 50)
         self.assertIsInstance(inputs['MemoryDebug'].type, WDL.Type.Boolean)
         self.assertFalse(inputs['MemoryDebug'].expr.eval(WDL.Env.Bindings(), WDL.StdLib.Base('1.0')).value)
         batch_call = next(node for node in walk(self.doc.workflow)
@@ -412,6 +414,54 @@ class PgenWdlTests(unittest.TestCase):
                 with self.subTest(input=name, failure=failure):
                     self.execute(task, broken=(name, failure))
 
+    def test_parameter_log_records_each_workflow_input_once(self):
+        task = self.tasks['PlanPgenSusie']
+        call = next(node for node in walk(self.doc.workflow)
+                    if isinstance(node, WDL.Tree.Call) and node.name == task.name)
+        log = next(d for d in self.doc.workflow.outputs if d.name == 'ParameterLog')
+        stdlib = WDL.StdLib.Base('1.0')
+        self.assertEqual(str(log.type), 'File')
+        self.assertEqual(log.expr.eval(self.cloud_output_environment(), stdlib).value,
+                         'gs://workflow-fixture/PlanPgenSusie/ParameterLog')
+        for custom in (False, True):
+            with self.subTest(custom=custom):
+                settings = {'MAC': 0, 'BatchSize': 13, 'CisDistance': 250000}
+                if custom:
+                    settings.update(MAC=7, MemoryDebug=True, SelectTopPhenotypePerCluster=True,
+                                    TopPhenotypePvalueColumn="qval 'quoted' $(touch PWNED) `touch PWNED`",
+                                    MAF=0.02, MinCallRate=0.88, GenotypeCacheMode='rolling',
+                                    GenotypeCacheMemoryGB=3.25, Threads=2, Cpu=4, BaseSeed=17,
+                                    BatchMemoryGB=22, BatchDiskGB=101, PlinkMemoryMB=2048,
+                                    PlanMemoryGB=9, PlanDiskGB=51, QcMemoryGB=10, QcDiskGB=102,
+                                    AggregateMemoryGB=11, AggregateDiskGB=52, MaxRetries=3,
+                                    PreemptibleAttempts=0, DockerImage='example.com/pgen:test')
+                env = WDL.Env.Bindings()
+                expected = []
+                for decl in self.doc.workflow.inputs:
+                    name = decl.name
+                    if isinstance(decl.type, WDL.Type.File):
+                        uri = 'gs://bucket/' + name if custom or not decl.type.optional else None
+                        value = WDL.Value.from_json(decl.type, uri)
+                    elif name in settings:
+                        value = WDL.Value.from_json(decl.type, settings[name])
+                    else:
+                        value = decl.expr.eval(env, stdlib)
+                    env = env.bind(name, value)
+                    rendered = '<unset>' if value.value is None else value.coerce(WDL.Type.String()).value
+                    expected.append([name, rendered])
+                inputs = {d.name: call.inputs[d.name].eval(env, stdlib).coerce(d.type) for d in task.inputs}
+                payload = self.execute(task, optional=custom, overrides=inputs)
+                self.assertCountEqual(payload['parameter_rows'], expected)
+
+    def test_planner_rejects_malformed_parameter_rows(self):
+        task = self.tasks['PlanPgenSusie']
+        typ = next(d.type for d in task.inputs if d.name == 'parameter_rows')
+        for rows in ([['MAC', '0'], ['MAC', '5']], [['SampleList', 'a\tb']],
+                     [['SampleList', 'a\nMAC\t5']], [['SampleList', 'a\rb']]):
+            with self.subTest(rows=rows):
+                self.execute(task, plan_failure='parameters',
+                             overrides={'parameter_rows': WDL.Value.from_json(typ, rows)})
+
     def test_planner_collects_dynamic_files_with_glob(self):
         # A list of filenames does not cause the GCP backend to upload them.
         outputs = {decl.name: decl for decl in self.tasks['PlanPgenSusie'].outputs
@@ -490,17 +540,24 @@ class PgenWdlTests(unittest.TestCase):
         WDL.values_from_json(inputs, self.doc.workflow.available_inputs,
                              self.doc.workflow.required_inputs, namespace='SusieR2')
         self.assertNotIn('SusieR2.ChromosomePgens', inputs)
-        explicit = {**inputs, 'SusieR2.SampleList': 'gs://bucket/optional-samples.tsv'}
-        WDL.values_from_json(explicit, self.doc.workflow.available_inputs,
-                             self.doc.workflow.required_inputs, namespace='SusieR2')
+        self.assertNotIn('SusieR2.LegacyMissingCode', inputs)
+        for name in ('BatchSize', 'CisDistance', 'MAC'):
+            with self.subTest(missing=name):
+                incomplete = inputs.copy()
+                del incomplete['SusieR2.' + name]
+                with self.assertRaisesRegex(WDL.Error.InputError, name):
+                    WDL.values_from_json(incomplete, self.doc.workflow.available_inputs,
+                                         self.doc.workflow.required_inputs, namespace='SusieR2')
+        explicit = {**inputs, 'SusieR2.MAC': 0, 'SusieR2.SampleList': 'gs://bucket/optional-samples.tsv'}
+        parsed = WDL.values_from_json(explicit, self.doc.workflow.available_inputs,
+                                      self.doc.workflow.required_inputs, namespace='SusieR2')
+        self.assertEqual(parsed['MAC'].value, 0)
         absent = {name: value for name, value in inputs.items() if name != 'SusieR2.SampleList'}
         WDL.values_from_json(absent, self.doc.workflow.available_inputs,
                              self.doc.workflow.required_inputs, namespace='SusieR2')
 
     def test_shared_qc_defaults_and_threshold_forwarding(self):
         inputs = {decl.name: decl for decl in self.doc.workflow.inputs}
-        self.assertIsInstance(inputs['MAC'].type, WDL.Type.Int)
-        self.assertEqual(inputs['MAC'].expr.eval(WDL.Env.Bindings(), WDL.StdLib.Base('1.0')).value, 0)
         self.assertEqual(inputs['MinCallRate'].expr.eval(WDL.Env.Bindings(), WDL.StdLib.Base('1.0')).value, 0.95)
         preparation = next(node for node in walk(self.doc.workflow)
                            if isinstance(node, WDL.Tree.Call) and node.name == 'PreparePgenBatches')
@@ -838,15 +895,19 @@ class PgenWdlTests(unittest.TestCase):
                 if not isinstance(part, WDL.Expr.Placeholder):
                     continue
                 for node in walk(part.expr):
-                    if isinstance(node, WDL.Expr.Apply) and node.function_name == 'write_lines':
+                    if isinstance(node, WDL.Expr.Apply) and node.function_name in ('write_lines', 'write_tsv'):
                         writers.append((task.name, str(node.arguments[0])))
                         self.assertIs(part.expr, node)
                         self.assertIsInstance(part.expr.type, WDL.Type.File)
                         name = str(node.arguments[0])
+                        if node.function_name == 'write_tsv':
+                            self.assertEqual(str(node.arguments[0].type), 'Array[Array[String]]')
+                            continue
                         metadata = name in METADATA_INPUTS
                         expected_item_type = WDL.Type.String if metadata else WDL.Type.File
                         self.assertIsInstance(node.arguments[0].type.item_type, expected_item_type)
         self.assertCountEqual(writers, [
+            ('PlanPgenSusie', 'parameter_rows'),
             ('PreparePgenBatches', 'worklists'),
             ('AggregatePgenSusie', 'summary_files'),
             ('AggregatePgenSusie', 'credible_set_files'),
@@ -891,6 +952,8 @@ class PgenWdlTests(unittest.TestCase):
                 value = 'gs://bucket/' + name
             elif isinstance(typ, WDL.Type.Array) and isinstance(typ.item_type, WDL.Type.File):
                 value = ['gs://bucket/' + name + '/one', 'gs://bucket/' + name + '/two']
+            elif name == 'parameter_rows':
+                value = [['MAC', '2'], ['PgenManifest', 'gs://bucket/pgen_manifest']]
             elif name == 'pgen_chromosomes':
                 value = ['1', '2']
             elif name in METADATA_INPUTS:
@@ -903,8 +966,6 @@ class PgenWdlTests(unittest.TestCase):
                          'plink_memory_mb': 1024}.get(name, 2)
             elif isinstance(typ, WDL.Type.Float):
                 value = 0.0
-            elif name == 'missing_code':
-                value = '-1' if optional else 'NA'
             else:
                 value = "qval 'one' 'two' $(touch PWNED) `touch PWNED`"
             raw[name] = WDL.Value.from_json(typ, value)
@@ -1008,7 +1069,7 @@ if args[0].endswith('/plan_pgen_susie.R'):
     elif failure == 'empty_outputs':
         for path in batches.iterdir():
             path.unlink()
-    elif failure:
+    elif failure and failure != 'parameters':
         raise ValueError('Unknown planner fixture failure: ' + failure)
     (plan / 'batch_worklists.txt').write_text(''.join(path + '\\n' for path in worklists))
     (plan / 'batch_phenotype_beds.txt').write_text(''.join(path + '\\n' for path in beds))
@@ -1041,6 +1102,8 @@ if args[0].endswith('/plan_pgen_susie.R'):
                 self.assertNotEqual(result.returncode, 0, 'Invalid planner outputs must stop the task')
                 self.assertTrue(captured.exists(), 'The planner must run before output checks')
                 self.assertIn('ERROR', result.stderr)
+                if plan_failure == 'parameters':
+                    self.assertIn('ERROR invalid workflow parameter table', result.stderr)
                 self.assertIn('CHECK', result.stdout)
                 self.assertNotIn('COMPLETE PGEN batch planning', result.stdout)
                 return
@@ -1059,18 +1122,23 @@ if args[0].endswith('/plan_pgen_susie.R'):
                 self.assertIn('CHECK', result.stdout)
                 self.assertIn('COMPLETE PGEN batch planning', result.stdout)
                 self.assertEqual(args[0], '/opt/r/scripts/plan_pgen_susie.R')
+                log = next(d for d in task.outputs if d.name == 'ParameterLog')
+                self.assertEqual(str(log.type), 'File')
+                path = log.expr.eval(env, TaskOutputStdLib(cwd)).value
+                self.assertEqual(path, 'plan/parameters.tsv')
+                lines = (cwd / path).read_text().splitlines()
+                self.assertEqual(lines[0], 'parameter\tvalue')
+                payload['parameter_rows'] = [line.split('\t') for line in lines[1:]]
                 self.assertNotIn('--chromosomes-file', args)
                 self.assertEqual(args[args.index('--pgen-manifest') + 1], localized['pgen_manifest'].value)
-                self.assertEqual(args[args.index('--batch-size') + 1], '100')
+                self.assertEqual(args[args.index('--batch-size') + 1], str(localized['batch_size'].value))
             elif task.name == 'RunPgenSusieBatch':
                 self.assertEqual(args[0], '/opt/r/scripts/run_pgen_susie_batch.R')
                 self.assertEqual('--memory-debug' in args, optional)
-                self.assertIn('--missing-code=' + localized['missing_code'].value, args)
-                self.assertNotIn('--missing-code', args)
+                self.assertFalse(any(arg.split('=', 1)[0] == '--missing-code' for arg in args))
             elif task.name == 'PreparePgenBatches':
                 self.assertEqual(args[0], '/opt/r/scripts/prepare_pgen_susie.R')
                 self.assertEqual(payload['lists']['--worklists-file'], localized['worklists'].json)
-                self.assertIn('--mac=' + str(localized['mac'].value), args)
                 rate = next(arg.split('=', 1)[1] for arg in args if arg.startswith('--min-call-rate='))
                 self.assertEqual(float(rate), localized['min_call_rate'].value)
             else:
@@ -1097,23 +1165,26 @@ if args[0].endswith('/plan_pgen_susie.R'):
                         self.assertNotIn(flag, args)
                     else:
                         self.assertEqual(args[args.index(flag) + 1], value.value)
+            if task.name in ('PlanPgenSusie', 'PreparePgenBatches', 'RunPgenSusieBatch'):
+                self.assertIn('--mac=' + str(localized['mac'].value), args)
+                self.assertEqual(args[args.index('--cis-distance') + 1], str(localized['cis_distance'].value))
             if task.name in ('PlanPgenSusie', 'RunPgenSusieBatch'):
                 flag = '--top-phenotype-pvalue-column'
                 self.assertEqual(args[args.index(flag) + 1], localized['top_phenotype_pvalue_column'].value)
                 self.assertEqual('--select-top-phenotype-per-cluster' in args, optional)
             return payload
 
-    def test_optparse_accepts_rendered_negative_missing_code(self):
-        rscript = shutil.which('Rscript')
-        if not rscript:
-            self.skipTest('Rscript is not installed; command-rendering assertions still run')
-        payload = self.execute(self.tasks['RunPgenSusieBatch'], optional=True)
-        argument = next(arg for arg in payload['args'] if arg.startswith('--missing-code='))
-        script = 'library_path <- Sys.getenv("BENCH_LIBRARY", unset = "")\nif (nzchar(library_path)) .libPaths(c(library_path, .libPaths()))\nif (!requireNamespace("optparse", quietly = TRUE)) quit(status = 77L)\nparser <- optparse::OptionParser(option_list = list(\n  optparse::make_option("--missing-code", type = "character")))\nparsed <- optparse::parse_args(parser, args = commandArgs(trailingOnly = TRUE),\n                              print_help_and_exit = FALSE)\nstopifnot(identical(parsed[["missing-code"]], "-1"))\n'
-        result = subprocess.run([rscript, '-', argument], input=script, text=True, capture_output=True)
-        if result.returncode == 77:
-            self.skipTest('R optparse is not installed; command-rendering assertions still run')
-        self.assertEqual(result.returncode, 0, result.stderr)
+    def test_required_batch_and_window_settings_reach_task_calls(self):
+        calls = {node.name: node for node in walk(self.doc.workflow) if isinstance(node, WDL.Tree.Call)}
+        env = WDL.Env.Bindings().bind('BatchSize', WDL.Value.Int(13))
+        env = env.bind('CisDistance', WDL.Value.Int(250000)).bind('MAC', WDL.Value.Int(7))
+        stdlib = WDL.StdLib.Base('1.0')
+        planner = calls['PlanPgenSusie']
+        self.assertEqual(planner.inputs['batch_size'].eval(env, stdlib).value, 13)
+        self.assertEqual(planner.inputs['mac'].eval(env, stdlib).value, 7)
+        for name in ('PlanPgenSusie', 'PreparePgenBatches', 'RunPgenSusieBatch'):
+            with self.subTest(task=name):
+                self.assertEqual(calls[name].inputs['cis_distance'].eval(env, stdlib).value, 250000)
 
     def test_all_task_commands_after_cloud_localization(self):
         for task in self.doc.tasks:

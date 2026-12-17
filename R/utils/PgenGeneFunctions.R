@@ -128,7 +128,7 @@ finemapPreparedPgenPhenotype <- function(phenotype_id, se, reader, covariates,
 
 # Per-outcome storage adapter. Statistical preparation stays in finemapPhenotype().
 finemapPgenPhenotype <- function(phenotype_id, se, reader, covariates,
-                                 cis_distance, missing_code,
+                                 cis_distance,
                                  ancestry_data = NULL, MAF = 0,
                                  variant_list = NULL, additional_genotypes = NULL,
                                  variant_report_file = NULL, timing_callback = NULL,
@@ -142,8 +142,6 @@ finemapPgenPhenotype <- function(phenotype_id, se, reader, covariates,
     if (loading && !is.null(timing_callback)) timing_callback("data_loading", "failed")
   }, add = TRUE)
   .pgenGeneId(phenotype_id, "phenotype_id")
-  # Validate the legacy option at the API boundary. Fits always use NA.
-  .validatePgenMissingCode(missing_code)
   metadata <- as.data.frame(SummarizedExperiment::rowData(se)) |>
     dplyr::filter(.data$phenotype_id == .env$phenotype_id)
   if (nrow(metadata) != 1L) {
@@ -187,7 +185,7 @@ finemapPgenPhenotype <- function(phenotype_id, se, reader, covariates,
             length(feature_samples), " selected samples")
   }
   raw <- readPgenWindow(reader, metadata$chromosome[[1L]], max(1, start), end,
-                        as_double = TRUE, use_dosages = TRUE, missing_code = "NA",
+                        as_double = TRUE, use_dosages = TRUE,
                         meanimpute = native_first, sample_ids = feature_samples)
   message("PGEN window dimensions: ", nrow(raw), " variants x ", ncol(raw), " samples")
   filtered <- filterMAF(raw, ancestry_data, MAF_threshold = MAF, variant_list = variant_list)
@@ -296,7 +294,7 @@ geneOutcomeSeed <- function(base_seed, gene_id, outcome_id) {
 
 # Save large fitted objects once, then return only compact batch-level tables.
 runPgenGene <- function(gene_id, outcomes, reader, output_root, base_seed,
-                        missing_code, provenance = list(), genotype_cache = NULL) {
+                        provenance = list(), genotype_cache = NULL) {
   gene_started <- proc.time()[["elapsed"]]
   gene_key <- geneArtifactKey(gene_id)
   outcome_ids <- names(outcomes)
@@ -304,7 +302,6 @@ runPgenGene <- function(gene_id, outcomes, reader, output_root, base_seed,
       anyNA(outcome_ids) || any(!nzchar(outcome_ids)) || anyDuplicated(outcome_ids)) {
     stop("outcomes must be a nonempty named list with unique outcome IDs", call. = FALSE)
   }
-  .validatePgenMissingCode(missing_code)
   if (!is.list(provenance)) stop("provenance must be a list", call. = FALSE)
   seeds <- vapply(outcome_ids, function(id) geneOutcomeSeed(base_seed, gene_id, id), integer(1))
   for (id in outcome_ids) {
@@ -416,7 +413,7 @@ runPgenGene <- function(gene_id, outcomes, reader, output_root, base_seed,
       .pgenGeneCaptureLog(extra_files[["log"]],
         .pgenGeneWithSeed(seed, finemapPgenPhenotype(
           outcome$phenotype_id, outcome$se, reader, outcome$covariates,
-          outcome$cis_distance, missing_code, ancestry_data = outcome$ancestry_data,
+          outcome$cis_distance, ancestry_data = outcome$ancestry_data,
           MAF = if (is.null(outcome$MAF)) 0 else outcome$MAF,
           variant_list = outcome$variant_list, additional_genotypes = outcome$additional_genotypes,
           variant_report_file = extra_files[["variant_positions"]], timing_callback = timing_callback,
@@ -461,7 +458,7 @@ runPgenGene <- function(gene_id, outcomes, reader, output_root, base_seed,
     sha256 = vapply(hashed_files, digest::digest, character(1), algo = "sha256", file = TRUE))
   record <- utils::modifyList(provenance, list(
     schema_version = 1L, gene_id = gene_id, gene_key = gene_key,
-    base_seed = as.integer(base_seed), missing_code = missing_code,
+    base_seed = as.integer(base_seed),
     seed_algorithm = "susier-gene-outcome-seed-v1:UTF8-byte-length:SHA256-first7hex",
     rng_kind = c("Mersenne-Twister", "Inversion", "Rejection"),
     outcomes = index, timing = gene_timing, artifacts = artifacts))

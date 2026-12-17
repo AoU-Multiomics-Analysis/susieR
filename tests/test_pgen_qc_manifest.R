@@ -113,7 +113,7 @@ run_pgen_qc_manifest_tests <- function(repo_dir = ".") {
   cli_plan <- file.path(root, "CLI plan")
   plan_args <- c("--phenotype-bed", bed, "--qtl-results", qtl,
     "--pgen-manifest", manifest_file, "--cis-distance", "10", "--batch-size", "1")
-  invoke("plan_pgen_susie.R", "plan", c(plan_args, "--output-dir", cli_plan))
+  invoke("plan_pgen_susie.R", "plan", c(plan_args, "--mac=0", "--output-dir", cli_plan))
   stopifnot(identical(readLines(file.path(cli_plan, "chromosome_pgens.tsv")),
                      unname(apply(as.data.frame(manifest), 1L, paste, collapse = "\t"))),
     identical(readLines(file.path(cli_plan, "unique_pgens.tsv")),
@@ -126,8 +126,8 @@ run_pgen_qc_manifest_tests <- function(repo_dir = ".") {
                       list(0:2, 4L, 3L)),
     identical(jsonlite::read_json(file.path(cli_plan, "batch_within_pgen_indices.json"), simplifyVector = TRUE),
               c(0L, 1L, 2L, 0L, 0L)))
-  for (arguments in list(c("--mac=-1"), c("--mac=0.5"), c("--min-call-rate=-0.1"),
-                         c("--min-call-rate=1.01"), c("--min-call-rate=NaN"))) {
+  for (arguments in list(c("--mac=-1"), c("--mac=0.5"), c("--mac=0", "--min-call-rate=-0.1"),
+                         c("--mac=0", "--min-call-rate=1.01"), c("--mac=0", "--min-call-rate=NaN"))) {
     invoke("plan_pgen_susie.R", "bad threshold", c(plan_args, arguments,
       "--output-dir", file.path(root, "bad threshold")), "MAC|call.rate")
   }
@@ -140,7 +140,7 @@ run_pgen_qc_manifest_tests <- function(repo_dir = ".") {
   legacy_plan <- file.path(root, "legacy plan")
   invoke("plan_pgen_susie.R", "legacy plan", c("--phenotype-bed", bed, "--qtl-results", qtl,
     "--chromosomes-file", chromosome_file, "--cis-distance", "10", "--batch-size", "1",
-    "--output-dir", legacy_plan))
+    "--mac=0", "--output-dir", legacy_plan))
   stopifnot(identical(readLines(file.path(cli_plan, "expected_outcomes.tsv")),
     readLines(file.path(legacy_plan, "expected_outcomes.tsv"))),
     !file.exists(file.path(legacy_plan, "unique_pgens.tsv")))

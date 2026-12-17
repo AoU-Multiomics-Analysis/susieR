@@ -48,9 +48,11 @@ run_susier2_merged_fit_tests <- function() {
       rowData = data.frame(phenotype_id = "trait", chromosome = "1",
                            phenotype_pos = 40L, row.names = "trait"))
   }
+  run_named_test("fitting does not take a missing code argument", {
+    stopifnot(!"missing_code" %in% names(formals(finemapPgenPhenotype)),
+              !"missing_code" %in% names(formals(runPgenGene)))
+  })
   run_named_test("sample IDs are literal and unique across genotype sources", {
-    expect_error_message(finemapPgenPhenotype("trait", make_se(ids), reader, cov, 60L,
-      "-9", additional_genotypes = extra), "missing_code")
     merged <- MergeAdditionalGenotypes(calls, extra[, rev(cohort)])
     expect_identical_value(merged, rbind(calls[, cohort], extra), "merged calls")
     expect_error_message(MergeAdditionalGenotypes(calls[, "X123", drop = FALSE],
@@ -77,13 +79,12 @@ run_susier2_merged_fit_tests <- function() {
   reference <- direct_fit(x)
   stopifnot(reference$converged, reference$pip[which(rownames(truth) == causal)] > 0.95,
             length(reference$sets$cs) == 1L)
-  fit <- function(label, sample_order, policy, features, expected = reference,
+  fit <- function(label, sample_order, features, expected = reference,
                   members = causal) {
     outcome <- list(phenotype_id = "trait", se = make_se(sample_order),
       covariates = cov[sample(ids), , drop = FALSE], region = "chr1_1_100",
       cis_distance = 60L, additional_genotypes = features[, sample(cohort), drop = FALSE])
-    result <- runPgenGene("gene", list(trait = outcome), reader, file.path(directory, label),
-                          41L, policy)
+    result <- runPgenGene("gene", list(trait = outcome), reader, file.path(directory, label), 41L)
     native <- readRDS(result$files[["rds"]])[[1]]
     if (nrow(features)) {
       full <- arrow::read_parquet(result$files[["full"]])
@@ -107,20 +108,20 @@ run_susier2_merged_fit_tests <- function() {
   }
   run_named_test("a planted signal survives missing codes and independent sample orders", {
     shuffled <- sample(ids)
-    baseline <- fit("NA", shuffled, "NA", extra)
-    minus <- fit("minus", shuffled, "-1", replace(extra, is.na(extra), -1))
+    baseline <- fit("NA", shuffled, extra)
+    minus <- fit("minus", shuffled, replace(extra, is.na(extra), -1))
     stopifnot(identical(baseline, minus))
-    invisible(fit("reordered", rev(shuffled), "NA", replace(extra, is.na(extra), -1)))
+    invisible(fit("reordered", rev(shuffled), replace(extra, is.na(extra), -1)))
     empty <- extra[0, , drop = FALSE]
-    no_features <- fit("empty", shuffled, "NA", empty)
+    no_features <- fit("empty", shuffled, empty)
     stopifnot(identical(no_features$variant_id, rownames(calls)[c(1, 4:6)]),
-              identical(no_features, fit("empty-minus", shuffled, "-1", empty)))
+              identical(no_features, fit("empty-repeat", shuffled, empty)))
   })
   run_named_test("two variants with identical calls share the signal in a single set", {
     pair <- rbind(extra, chr1_74_A_G = extra[causal, ])
     members <- c(causal, "chr1_74_A_G")
     expected <- direct_fit(cbind(x, chr1_74_A_G = x[, causal]))
-    paired <- fit("paired", sample(ids), "-1", pair, expected, members)
+    paired <- fit("paired", sample(ids), pair, expected, members)
     stopifnot(max(abs(paired$pip[paired$variant_id %in% members] - 0.5)) < 1e-6)
   })
 }

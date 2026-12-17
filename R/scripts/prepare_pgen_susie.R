@@ -12,11 +12,14 @@ option <- function(name, type = "character", default = NULL) {
     dest = gsub("-", "_", name, fixed = TRUE))
 }
 options <- list(option("pgen"), option("pvar"), option("psam"), option("worklists-file"),
-  option("cis-distance", "integer", 1000000L), option("mac", "double", 0),
+  option("cis-distance", "double"), option("mac", "double"),
   option("min-call-rate", "double", .95), option("plink2", default = "plink2"),
   option("plink-memory-mb", "integer", 1024L), option("output-dir"))
 opt <- parse_args(OptionParser(option_list = options))
-required <- c("pgen", "pvar", "psam", "worklists_file", "output_dir")
+required <- c("pgen", "pvar", "psam", "worklists_file", "cis_distance", "mac", "output_dir")
 missing <- required[vapply(required, function(name) is.null(opt[[name]]), logical(1))]
-if (length(missing)) stop("Missing required arguments: ", paste(missing, collapse = ", "), call. = FALSE)
+if (length(missing)) {
+  flags <- paste0("--", gsub("_", "-", missing, fixed = TRUE))
+  stop("Missing required arguments: ", paste(flags, collapse = ", "), call. = FALSE)
+}
 preparePgenBatches(opt)

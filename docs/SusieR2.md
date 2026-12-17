@@ -1,26 +1,33 @@
 # SuSiE 2.0 PGEN workflow
 
-[SusieR2.wdl](../workflows/SusieR2.wdl) is a WDL 1.0 workflow for Terra's managed Cromwell service. It plans batches, applies shared PLINK QC, creates the batch PGEN subsets, fits each selected outcome, and combines the batch tables. Each original input triplet is localized once by its preparation task. Each SuSiE task localizes only its own smaller batch PGEN/PVAR/PSAM files. The default batch size is 50 genes. Set `SusieR2.BatchSize` to another positive integer, such as 100, to change this limit. All outcomes for one gene stay in one batch.
+[SusieR2.wdl](../workflows/SusieR2.wdl) is a WDL 1.0 workflow for Terra's managed Cromwell service. It plans batches, applies shared PLINK QC, creates the batch PGEN subsets, fits each selected outcome, and combines the batch tables. Each original input triplet is localized once by its preparation task. Each SuSiE task localizes only its own smaller batch PGEN/PVAR/PSAM files. All outcomes for one gene stay in one batch.
 
 The complete workflow has **not completed validation on Terra**. Local WDL checks and command tests do not establish Terra compatibility. No cloud jobs were submitted for these checks.
 
 ## Inputs
 
+Supply the four required files and three integers for each run.
+The example uses `MAC = 0`, `BatchSize = 50` and `CisDistance = 1000000`.
+To update a saved Terra configuration, remove `SusieR2.LegacyMissingCode` and set all three integers.
+The workflow detects missing genotype values automatically.
+Use the WDL and PGEN image from the same revision. Older images require the removed `--missing-code` flag.
+
 Copy [the input example](../examples/inputs/SusieR2.inputs.json) and replace each placeholder cloud path. Supply a headered PGEN TSV using [the manifest example](../examples/inputs/SusieR2.pgen_manifest.tsv). Its four columns, in order, are `chromosome`, `pgen`, `pvar`, and `psam`. Add one row for each chromosome that contains a selected phenotype. A shared PSAM path can appear in several rows. Genotype paths must be absolute cloud or local paths; they are not resolved relative to the manifest.
 
 | Input | Type | Use |
 |---|---|---|
-| `PgenManifest` | File | Headered TSV with chromosome and matching PGEN, PVAR, and PSAM locations. Replaces the previous `ChromosomePgens` array input. |
-| `PhenotypeBed` | File | Phenotype BED with its original header, first four feature columns, and sample columns. |
-| `QtlResults` | File | Supply `phenotype_id` and `qval`. The planner selects traits with a numeric `qval < 0.05`. Blank fields and `NA` are missing. Other nonnumeric values and values outside 0 to 1 stop selection. |
-| `Covariates` | File | Covariate table for the existing data loader. |
+| `PgenManifest` | File, required | Headered TSV with chromosome and matching PGEN, PVAR, and PSAM locations. Replaces the previous `ChromosomePgens` array input. |
+| `PhenotypeBed` | File, required | Phenotype BED with its original header, first four feature columns, and sample columns. |
+| `QtlResults` | File, required | Supply `phenotype_id` and `qval`. The planner selects traits with a numeric `qval < 0.05`. Blank fields and `NA` are missing. Other nonnumeric values and values outside 0 to 1 stop selection. |
+| `Covariates` | File, required | Covariate table for the existing data loader. |
+| `MAC` | Integer, required | Minimum minor allele count for PGEN variants. Set `0` to disable this filter. |
+| `BatchSize` | Integer, required | Maximum number of genes per batch on one chromosome. Use a value of at least `1`. |
+| `CisDistance` | Integer, required | Distance in base pairs on each side of the phenotype midpoint. Use `0` or a positive value. |
 | `SampleList` | Optional File | Supply a header and unique IDs in the first column. The fit uses list order. If omitted, the fit uses shared genotype and phenotype IDs in PSAM order. |
-| `LegacyMissingCode` | String, required | Use `NA` or `-1`. The workflow records this setting. Both settings treat missing calls the same way during fitting. |
 | `GeneMap` | Optional File | TSV with `phenotype_id` and `gene_id`. Without this input, each selected phenotype is its own gene and outcome. |
 | `Ancestry` | Optional File | Supply unique `research_id` values and an `ancestry_pred_other` column. A positive `MAF` requires this file unless you supply `VariantList`. |
 | `VariantList` | Optional File | Supply one ID per line, for example `chr1_101_A_C`. The optional header can be `variant`, `variants`, `variant_id`, `id`, or `snp`, in any letter case. This list takes precedence over ancestry MAF. |
 | `AdditionalGenotypes` | Optional File | Supply a tab-separated file with a header. The first three columns contain the variant ID, phenotype ID and feature type, in that order. Each subsequent column contains numeric values for one sample. |
-| `MAC` | Integer, default `0` | Minimum minor allele count for PGEN variants. `0` disables this filter. |
 | `MinCallRate` | Float, default `0.95` | Minimum fraction of input samples with called genotypes. For diploid autosomes this is `AN / (2 × sample count)`. `0` disables this filter. |
 
 Initial PGEN support is for diploid, biallelic variants on autosomes 1–22. The planner accepts chromosome aliases such as `1` and `chr1`. A gene cannot span chromosomes. The planner rejects missing chromosome inputs, duplicate chromosome IDs, ambiguous mappings, and duplicate phenotype IDs.
@@ -95,18 +102,15 @@ ALT calls after rounding the primary dosages. For additional features, it
 keeps rows with at least one observed nonzero value. It replaces a missing
 value with the mean of the observed values in that row for the final cohort.
 
-## Settings
+## Optional settings
 
 | Input | Default |
 |---|---:|
-| `BatchSize` | 50 genes |
-| `CisDistance` | 1000000 bases |
 | `BaseSeed` | 1 |
 | `MemoryDebug` | false |
 | `GenotypeCacheMode` | auto |
 | `GenotypeCacheMemoryGB` | 0 (20% of task memory) |
 | `MAF` | 0 |
-| `MAC` | 0 (off) |
 | `MinCallRate` | 0.95 |
 | `SelectTopPhenotypePerCluster` | false |
 | `TopPhenotypePvalueColumn` | `qval` |
@@ -153,7 +157,7 @@ with this logging change.
 
 The planner sorts genes by chromosome and position. It derives each feature position from `floor((BED start + BED end) / 2)`. Cis windows use inclusive coordinates, with the query start clamped to 1. PLINK uses `--extract range` for these 1-based regions. Disjoint windows retain their gaps. Extraction retains the complete genotype sample cohort. Ancestry MAF filtering therefore runs before the phenotype sample subset. The fit keeps the existing phenotype missing-value behavior.
 
-`MinCallRate` defaults to `0.95`: a variant must have called genotypes in at least 95% of the input PGEN samples. A value exactly at the threshold passes. `MAC` defaults to `0`; set it to a positive integer, such as `"SusieR2.MAC": 5`, to require a minor allele count of at least 5 as well. These filters use the complete input cohort, including nonfounders and samples without phenotypes, before imputation or phenotype sample selection.
+The default `MinCallRate` of `0.95` requires genotype calls in at least 95% of the input PGEN samples. A value exactly at the threshold passes. Set `MAC` to `5` to require a minor allele count of at least five. These filters use the complete input cohort, including nonfounders and samples without phenotypes, before imputation or phenotype sample selection.
 
 Preparation uses PLINK's native `--mac`, `--geno` and `--nonfounders` filters. `--geno` receives `1 - MinCallRate`, or `0.05` by default. Its missingness rule uses hard calls. Native `--mac` uses dosages when present; for hardcall-only inputs these are the same allele counts. The QC table keeps descriptive hardcall `AC`, `AN` and `MAC` values and adds `FILTER_MAC` for the native allele count used by the filter. PVAR INFO annotations do not supply these counts. The retained native PGEN records preserve phase and dosage data.
 
@@ -177,17 +181,25 @@ The [IKZF1 cis benchmark](../benchmarks/synthetic_scale/reports/2026-11-06-real-
 
 ## Localization and commands
 
-All files that tasks open use WDL `File`, `File?`, or `Array[File]` inputs. Genotype files remain typed in the workflow's chromosome structs and in the batch task's separate inputs. The workflow has no file-writing expressions. The planner writes worklists and phenotype BEDs inside its task. It collects these files with explicit `glob()` outputs so Terra uploads them before the planner VM exits. Reading a list of filenames with `read_lines()` is not sufficient for this upload step. The command checks file counts, matching batch IDs, and file order against the planner lists. The workflow pairs both file arrays and chromosome indexes with `zip()`, which rejects unequal counts before batch localization. These files remain typed outputs and inputs for the fit tasks.
+All files that tasks open use WDL `File`, `File?`, or `Array[File]` inputs. Genotype files remain typed in the workflow's chromosome structs and in the batch task's separate inputs. The workflow creates files only inside tasks. The planner writes worklists and phenotype BEDs inside its task. It collects these files with explicit `glob()` outputs so Terra uploads them before the planner VM exits. Reading a list of filenames with `read_lines()` is not sufficient for this upload step. The command checks file counts, matching batch IDs, and file order against the planner lists. The workflow pairs both file arrays and chromosome indexes with `zip()`, which rejects unequal counts before batch localization. These files remain typed outputs and inputs for the fit tasks.
 
 Use separate task `File` inputs when a command applies `sub()` to escape paths. In Cromwell 85, `sub(struct.member, ...)` can retain the cloud URI even after the file downloads. The batch task uses `sub(pgen, ...)`, `sub(pvar, ...)`, and `sub(psam, ...)` so the local paths reach the command. The unresolved-URI and readable-file checks still run before R or PLINK.
 
-Each task uses named CLI arguments. Optional arguments are added only when their Files are present. The aggregate task writes newline-delimited lists of the already localized companion Files inside its command. Cloud URIs in a table are metadata and cannot cause automatic localization. Required inputs must be supplied as explicit WDL Files. The commands and R scripts check that local input files are readable before computation. They report an unresolved cloud URI as a localization error.
+Each task uses named CLI arguments. For a standalone run, give the planner `--batch-size`, `--cis-distance` and `--mac`. Supply `--cis-distance` and `--mac` to preparation and fitting. Use `--mac 0` when fitting a prepared batch. Optional arguments are added only when their Files are present. The aggregate task writes newline-delimited lists of the already localized companion Files inside its command. Cloud URIs in a table are metadata and cannot cause automatic localization. Required inputs must be supplied as explicit WDL Files. The commands and R scripts check that local input files are readable before computation. They report an unresolved cloud URI as a localization error.
 
 The command placeholders use WDL 1.0 `write_lines()` to create these lists after input localization. Their generated paths remain typed Files until command rendering, so Cromwell can map them into the container. No file-writing function runs at workflow scope. CI validates the complete PGEN descriptor and input metadata with pinned WOMtool 85, in addition to miniwdl and the command-localization tests.
 
 ## Outputs and retries
 
-The workflow returns these combined tables:
+`PlanPgenSusie` writes `plan/parameters.tsv`. Map the `SusieR2.ParameterLog` output in Terra to keep this file.
+The `parameter` and `value` columns contain one row per workflow input, including default values.
+An omitted optional file has the value `<unset>`. File entries show the original cloud paths.
+The planner uses these paths only for the log. It opens the separate, localized file inputs.
+Do not include tabs or line breaks in input values. These characters would change the TSV layout.
+The log shows the requested `MAC`, even when the fitting task uses `0` after shared QC.
+For automatic settings such as `Threads = 0`, check the batch log for the selected value.
+
+The workflow also returns the files listed below.
 
 - `SusieParquet`: selected variant results.
 - `CredibleSetsParquet`: credible-set results.
@@ -346,7 +358,7 @@ Sample IDs must match exactly. The IDs `X123`, `123` and `00123` refer to differ
 
 An explicitly associated additional variant keeps its supplied chromosome, including when it differs from the gene's chromosome. In the variant summary, `chromosome` describes the variant. In the outcome index, `chromosome` describes the gene. Aggregation checks each value against the corresponding identity.
 
-Each gene's provenance records scientific files by argument role, with explicit presence and SHA256 values. This includes optional ancestry, variant-list, and additional-genotype files. Preparation records the source triplet once; each worker verifies only its own subset and companion inputs. The record includes MAF, effective variant-filter mode, cis distance, phenotype selection, missing-code policy, seed settings, package versions, and SHA256 values for the pipeline scripts and functions. Variant lists take precedence over ancestry MAF. The image reference comes from the typed WDL image input; local runs record `local` unless `SUSIER_RUNTIME_IMAGE` is set. Upstream source SHAs come from the image environment when available. An image tag records the requested reference; use a digest for a fixed image identity.
+Each gene's provenance records scientific files by argument role, with explicit presence and SHA256 values. This includes optional ancestry, variant-list, and additional-genotype files. Preparation records the source triplet once; each worker verifies only its own subset and companion inputs. The record includes MAF, effective variant-filter mode, cis distance, phenotype selection, seed settings, package versions, and SHA256 values for the pipeline scripts and functions. Variant lists take precedence over ancestry MAF. The image reference comes from the typed WDL image input; local runs record `local` unless `SUSIER_RUNTIME_IMAGE` is set. Upstream source SHAs come from the image environment when available. An image tag records the requested reference; use a digest for a fixed image identity.
 
 The aggregator reads explicit batch summary, credible-set, index, and diagnostic
 Files. It does not read gene RDS files. It combines the supplied rows without
@@ -365,7 +377,7 @@ miniwdl check workflows/SusieR2.wdl
 python3 tests/test_pgen_wdl.py .
 ```
 
-The tests reject workflow-scope file writers. They also render and run every task command after simulated cloud-to-local File replacement. A recording CLI checks exact scalar arguments and file-list contents, including optional inputs, spaces, apostrophes, dollar expressions, and backticks. The WDL CI job also uses the command renderer in the pinned WOMtool 85 JAR to check the batch command with cloud File values and a local-path mapper. This catches the struct-member path error that a test with pre-localized inputs cannot detect. These checks use no Docker build or Terra submission. The separate image workflow builds and tests the installed R and PLINK code in GitHub Actions.
+The tests reject workflow-scope file writers. They also render and run every task command after simulated cloud-to-local File replacement. A recording CLI checks exact scalar arguments and file-list contents, including optional inputs, spaces, apostrophes, dollar expressions, and backticks. The WDL CI job also uses the command renderer in the pinned WOMtool 85 JAR to check the planner, preparation and batch commands with cloud File values and a local-path mapper. This catches the struct-member path error that a test with pre-localized inputs cannot detect. These checks use no Docker build or Terra submission. The separate image workflow builds and tests the installed R and PLINK code in GitHub Actions.
 
 Normal image builds check CPU detection in a container limited to one CPU. They also run thread-setting tests, the standalone MAC check, the shared QC count tests, and one small installed-code smoke test: 48 samples, shared preparation, one cis-window extraction, one SuSiE fit, and aggregation. They check count and call-rate boundaries, duplicate IDs, retained phase/dosage, source hashes, extracted genotypes, inferred sample order, model outputs, timing records, thread settings, and reusable manifests. The full regression and legacy parity suites remain available. To run them in GitHub Actions, start the **SuSiE PGEN image CI** workflow manually and enable `full_checks`. To run them in an existing image, use `bash tests/test_pgen_container.sh --full`. Automatic image builds still require a change to source installed in the image.
 
@@ -373,7 +385,7 @@ Each image smoke run compares PIPs in the primary and full tables with the
 original multi-effect fit. It checks variants outside credible sets and
 cached extraction. Each run also checks the input parsers and fits with one to ten
 predictors. The merged genotype test uses 100 retained samples and a known
-causal variant. It compares both missing codes and different sample orders
+causal variant. It compares `NA` and `-1` values and different sample orders
 with a direct SuSiE fit after independent covariate adjustment. A second fit
 checks that two identical predictors share a credible set. The tests read
 the saved RDS, outcome index and Parquet files to verify the exported values.

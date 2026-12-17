@@ -113,11 +113,10 @@ makePgenBatchProvenance <- function(opt, batch_id, batch_files, plink_version,
              "covariates", "sample_list", "ancestry", "variant_list", "additional_genotypes",
              "genotype_qc_report", "prepared_batch_manifest")
   inputs <- purrr::map(setNames(roles, roles), ~ file_record(opt[[.x]]))
-  standalone_mac <- if (is.null(opt$mac)) 0 else opt$mac
   prepared_report <- if (is.null(opt$prepared_batch_manifest)) NULL else
     readPgenPreparedBatchReport(opt, worklist, reader, inputs)
   genotype_qc <- if (is.null(prepared_report)) {
-    readPgenBatchQcReport(opt$genotype_qc_report, inputs, standalone_mac, pgen_sample_count)
+    readPgenBatchQcReport(opt$genotype_qc_report, inputs, opt$mac, pgen_sample_count)
   } else if (is.null(prepared_report$shared_qc)) NULL else prepared_report$shared_qc$report
   scripts_dir <- normalizePath(Sys.getenv("SUSIER_SCRIPTS_PATH",
     unset = file.path(dirname(functions_dir), "scripts")), mustWork = TRUE)
@@ -125,7 +124,7 @@ makePgenBatchProvenance <- function(opt, batch_id, batch_files, plink_version,
     file.path(scripts_dir, c("plan_pgen_susie.R", "run_pgen_susie_batch.R",
                             "aggregate_pgen_susie.R", "filter_pgen_susie.R", "prepare_pgen_susie.R")))
   pipeline <- purrr::map(setNames(source_paths, basename(source_paths)), file_record)
-  mac <- if (is.null(genotype_qc)) standalone_mac else genotype_qc$thresholds$mac
+  mac <- if (is.null(genotype_qc)) opt$mac else genotype_qc$thresholds$mac
   min_call_rate <- if (is.null(genotype_qc)) 0 else genotype_qc$thresholds$min_call_rate
   filter_modes <- if (mac > 0) "mac" else character()
   if (min_call_rate > 0) filter_modes <- c(filter_modes, "call_rate")
@@ -147,7 +146,7 @@ makePgenBatchProvenance <- function(opt, batch_id, batch_files, plink_version,
         if (mac > 0) "plink2_mac" else "disabled",
       mac_sample_scope = "all_input_pgen_samples", mac_include_nonfounders = TRUE,
       memory_debug = isTRUE(opt$memory_debug),
-      cis_distance = opt$cis_distance, missing_code = opt$missing_code,
+      cis_distance = opt$cis_distance,
       select_top_phenotype_per_cluster = isTRUE(opt$select_top_phenotype_per_cluster),
       top_phenotype_pvalue_column = opt$top_phenotype_pvalue_column,
       base_seed = opt$base_seed,
@@ -229,7 +228,8 @@ runPgenSusieBatch <- function(opt) {
   batch_started <- proc.time()[["elapsed"]]
   previous_memory_debug <- options(susier.memory_debug = isTRUE(opt$memory_debug))
   on.exit(options(previous_memory_debug), add = TRUE)
-  if (is.null(opt$mac)) opt$mac <- 0
+  if (is.null(opt$mac)) stop("--mac is required", call. = FALSE)
+  if (is.null(opt$cis_distance)) stop("--cis-distance is required", call. = FALSE)
   if (is.null(opt$genotype_cache_mode)) opt$genotype_cache_mode <- "auto"
   if (is.null(opt$genotype_cache_memory_gb)) opt$genotype_cache_memory_gb <- 0
   if (is.null(opt$job_memory_gb)) opt$job_memory_gb <- 16
@@ -258,9 +258,6 @@ runPgenSusieBatch <- function(opt) {
   optional_paths <- opt[optional_names]
   optional_paths <- optional_paths[!vapply(optional_paths, is.null, logical(1))]
   if (length(optional_paths)) requireBatchLocalFiles(optional_paths)
-  if (is.null(opt$missing_code) || !opt$missing_code %in% c("NA", "-1")) {
-    stop("--missing-code is required and must be NA or -1", call. = FALSE)
-  }
   if (is.null(opt$output_dir) || !nzchar(opt$output_dir) ||
       grepl("[\r\n]", opt$output_dir)) {
     stop("--output-dir must be a nonempty local directory", call. = FALSE)
@@ -457,7 +454,7 @@ runPgenSusieBatch <- function(opt) {
     })
     names(outcomes) <- selected$outcome_id
     result <- runPgenGene(gene_id, outcomes, reader, output_dir, opt$base_seed,
-                           opt$missing_code, provenance, genotype_cache = genotype_cache)
+                           provenance = provenance, genotype_cache = genotype_cache)
     result$summary <- decorateBatchTable(result$summary, worklist, gene_id)
     result$credible_sets <- decorateBatchTable(result$credible_sets, worklist, gene_id)
     result$diagnostics <- decorateBatchTable(result$diagnostics, worklist, gene_id)
@@ -509,8 +506,8 @@ batchOption <- function(name, type = "character", default = NULL, help = name) {
 batch_options <- list(
   batchOption("pgen"), batchOption("pvar"), batchOption("psam"),
   batchOption("worklist"), batchOption("phenotype-bed"), batchOption("qtl-results"),
-  batchOption("covariates"), batchOption("sample-list"), batchOption("missing-code"),
-  batchOption("output-dir"), batchOption("cis-distance", "integer", 1000000L),
+  batchOption("covariates"), batchOption("sample-list"),
+  batchOption("output-dir"), batchOption("cis-distance", "double", help = "Required cis distance in bases"),
   batchOption("base-seed", "integer", 1L), batchOption("maf", "double", 0),
   batchOption("threads", "double", 0,
     help = "Thread limit for PLINK and supported numerical libraries; 0 uses the detected task CPU allowance"),
@@ -520,8 +517,8 @@ batch_options <- list(
     help = "Cache memory limit in decimal GB; 0 uses 20 percent of job memory"),
   batchOption("job-memory-gb", "double", 16,
     help = "Declared task memory in decimal GB for automatic cache budgeting"),
-  batchOption("mac", "double", 0,
-    help = "Minimum minor allele count across all input PGEN samples; 0 disables the filter"),
+  batchOption("mac", "double",
+    help = "Required minimum minor allele count across all input PGEN samples. Set to 0 to disable filtering."),
   batchOption("prepared-batch-manifest",
     help = "Preparation report for this exact batch shard; requires --mac 0 and bypasses PLINK"),
   batchOption("genotype-qc-report",

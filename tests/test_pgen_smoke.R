@@ -86,11 +86,18 @@ run_pgen_smoke <- function() {
                                   pvar = pvar, psam = psam), pgen_manifest)
 
   plan_dir <- file.path(directory, "plan")
-  invoke("plan_pgen_susie.R", c(
-    "--phenotype-bed", phenotype_bed, "--qtl-results", qtl,
+  check_required <- function(script, arguments, flags) {
+    for (flag in flags) {
+      index <- match(flag, arguments)
+      invoke(script, arguments[-c(index, index + 1L)], paste0(script, "_without_", flag),
+             paste("Missing required arguments:", flag))
+    }
+  }
+  plan_args <- c("--phenotype-bed", phenotype_bed, "--qtl-results", qtl,
     "--pgen-manifest", pgen_manifest, "--cis-distance", "100",
-    "--batch-size", "1", "--gene-map", gene_map, "--output-dir", plan_dir
-  ), "planner")
+    "--batch-size", "1", "--mac", "0", "--gene-map", gene_map, "--output-dir", plan_dir)
+  check_required("plan_pgen_susie.R", plan_args, c("--mac", "--batch-size", "--cis-distance"))
+  invoke("plan_pgen_susie.R", plan_args, "planner")
   stopifnot("Planner must preserve the typed chromosome input index" =
     identical(jsonlite::read_json(file.path(plan_dir, "batch_chromosome_indices.json"),
                                   simplifyVector = TRUE), 0L))
@@ -107,10 +114,12 @@ run_pgen_smoke <- function() {
 
   prepare_dir <- file.path(directory, "prepared")
   qc_dir <- file.path(prepare_dir, "qc")
-  invoke("prepare_pgen_susie.R", c("--pgen", pgen, "--pvar", pvar, "--psam", psam,
+  prepare_args <- c("--pgen", pgen, "--pvar", pvar, "--psam", psam,
     "--worklists-file", file.path(plan_dir, "batch_worklists.txt"), "--cis-distance", "100",
     "--mac", "0", "--min-call-rate", "0.95", "--plink2", plink,
-    "--output-dir", prepare_dir), "preparation")
+    "--output-dir", prepare_dir)
+  check_required("prepare_pgen_susie.R", prepare_args, c("--mac", "--cis-distance"))
+  invoke("prepare_pgen_susie.R", prepare_args, "preparation")
   prepared <- paste0(file.path(qc_dir, "filtered"), c(".pgen", ".pvar", ".psam"))
   qc_report <- file.path(qc_dir, "qc.json")
   qc <- jsonlite::read_json(qc_report, simplifyVector = TRUE)
@@ -129,7 +138,7 @@ run_pgen_smoke <- function() {
     "--genotype-qc-report", qc_report,
     "--worklist", worklists[[1L]], "--phenotype-bed", beds[[1L]],
     "--qtl-results", qtl, "--covariates", covariates, "--cis-distance", "100",
-    "--base-seed", "82", "--plink2", file.path(directory, "does-not-exist-plink"), "--missing-code=NA",
+    "--base-seed", "82", "--plink2", file.path(directory, "does-not-exist-plink"), "--mac", "0",
     "--genotype-cache-mode", "none", "--genotype-cache-memory-gb", "0",
     "--job-memory-gb", "16", "--threads", "2",
     "--output-dir", batch_dir

@@ -212,7 +212,7 @@ run_pgen_sample_selection_tests <- function(repo_dir) {
     # Reach worklist validation without PLINK, genotype reads, or model fits.
     batch_opt <- list(pgen = paths[["pgen"]], pvar = paths[["pgen"]], psam = paths[["pgen"]],
       worklist = paths[["qtl"]], phenotype_bed = paths[["bed"]], qtl_results = paths[["qtl"]],
-      covariates = paths[["covariates"]], sample_list = NULL, missing_code = "NA",
+      covariates = paths[["covariates"]], sample_list = NULL, mac = 0,
       output_dir = directory, cis_distance = 100L, base_seed = 1L,
       plink_memory_mb = 1024L, maf = 0)
     expect_error_message(runPgenSusieBatch(batch_opt), "Invalid batch worklist")

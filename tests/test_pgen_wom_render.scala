@@ -22,7 +22,7 @@ object PgenWomRender extends App {
   val factory = new WdlDraft3LanguageFactory(ConfigFactory.parseString("enabled = true"))
   val bundle = factory.getWomBundle(source, None, "", List.empty, List(factory))
     .fold(errors => sys.error(errors.toString), identity)
-  for (taskName <- List("PreparePgenBatches", "RunPgenSusieBatch"); includeOptional <- List(false, true)) {
+  for (taskName <- List("PlanPgenSusie", "PreparePgenBatches", "RunPgenSusieBatch"); includeOptional <- List(false, true)) {
     val task = bundle.allCallables(taskName).asInstanceOf[CommandTaskDefinition]
     val cwd = Files.createTempDirectory("susier-wom-render-")
     try {
@@ -30,14 +30,27 @@ object PgenWomRender extends App {
       val expectedFiles = mutable.Map.empty[String, String]
       val expectedLists = mutable.Map.empty[String, Vector[String]]
       val generatedFiles = mutable.Set.empty[String]
+      // The same URI remains a string in the log and becomes a local path for R.
+      def plannerUri(name: String): String =
+        "gs://bucket/" + name + " 'quoted' \"double\" $(touch PWNED) `touch PWNED`"
+      val parameterRows = Vector(
+        Vector("PgenManifest", plannerUri("pgen_manifest")),
+        Vector("GeneMap", if (includeOptional) plannerUri("gene_map") else "<unset>"),
+        Vector("SampleList", if (includeOptional) plannerUri("sample_list") else "<unset>"),
+        Vector("MAC", if (includeOptional) "5" else "0"),
+        Vector("BatchSize", "1"),
+        Vector("CisDistance", "1"))
       def inputValue(typ: WomType, name: String): WomValue = typ match {
         case WomSingleFileType =>
-          val uri = "gs://bucket/" + name
+          val uri = if (taskName == "PlanPgenSusie") plannerUri(name) else "gs://bucket/" + name
           val local = cwd.resolve("input 'quoted' \"double\" $(touch PWNED) `touch PWNED` " + name)
           Files.writeString(local, "fixture\n")
           mapping(uri) = local.toString
           expectedFiles(name) = local.toString
           WomSingleFile(uri)
+        case array: WomArrayType if name == "parameter_rows" =>
+          val rowType = array.memberType.asInstanceOf[WomArrayType]
+          WomArray(array, parameterRows.map(row => WomArray(rowType, row.map(WomString(_)))))
         case array: WomArrayType =>
           val members = Vector(0, 1).map(index => inputValue(array.memberType, name + "_" + index))
           expectedLists(name) = Vector(0, 1).map(index => expectedFiles.remove(name + "_" + index).get)
@@ -58,7 +71,7 @@ object PgenWomRender extends App {
         case WomFloatType => WomFloat(if (name == "min_call_rate") 0.95
           else if (name == "cache_memory_gb") 3.25 else 0.0)
         case WomStringType =>
-          WomString(if (name == "missing_code") "-1" else "qval 'quoted' $(touch PWNED) `touch PWNED`")
+          WomString("qval 'quoted' $(touch PWNED) `touch PWNED`")
         case other => sys.error("Unsupported fixture input type: " + other)
       }
       val inputs = task.inputs.map(input => input -> inputValue(input.womType, input.name)).toMap
@@ -87,7 +100,18 @@ object PgenWomRender extends App {
       Files.writeString(stub, """#!/usr/bin/env python3
 import os, pathlib, sys
 pathlib.Path('capture.args').write_bytes(b''.join(os.fsencode(arg) + b'\0' for arg in sys.argv[1:]))
-if sys.argv[1].endswith('/prepare_pgen_susie.R'):
+if sys.argv[1].endswith('/plan_pgen_susie.R'):
+    output = pathlib.Path(sys.argv[sys.argv.index('--output-dir') + 1])
+    batches = output / 'batches'
+    batches.mkdir(parents=True)
+    for name, extension in [('worklists', 'tsv'), ('phenotype_beds', 'bed')]:
+        path = batches / ('batch_000001.' + extension)
+        path.write_text('fixture\n')
+        (output / ('batch_' + name + '.txt')).write_text(str(path) + '\n')
+    for name in ('unique_pgens.tsv', 'batch_pgen_indices.json', 'pgen_batch_indices.json',
+                 'batch_within_pgen_indices.json'):
+        (output / name).write_text('fixture\n')
+elif sys.argv[1].endswith('/prepare_pgen_susie.R'):
     output = pathlib.Path(sys.argv[sys.argv.index('--output-dir') + 1])
     batches = output / 'batches'
     batches.mkdir(parents=True)
@@ -108,10 +132,14 @@ if sys.argv[1].endswith('/prepare_pgen_susie.R'):
       val exit = Process(Seq("bash", "command.sh"), cwd.toFile,
         "PATH" -> (bin.toString + java.io.File.pathSeparator + sys.env("PATH")))
         .!(ProcessLogger(line => stdout.append(line).append('\n'), line => stderr.append(line).append('\n')))
-      assert(exit == 0, "Cromwell-rendered batch command failed (optional inputs=" + includeOptional + "):\n" + stderr)
+      assert(exit == 0, "Cromwell-rendered " + taskName + " command failed (optional inputs=" + includeOptional + "):\n" + stderr)
       val actual = new String(Files.readAllBytes(cwd.resolve("capture.args")), UTF_8)
         .split("\u0000", -1).dropRight(1).toVector
-      val cli = if (taskName == "PreparePgenBatches") "prepare_pgen_susie.R" else "run_pgen_susie_batch.R"
+      val cli = taskName match {
+        case "PlanPgenSusie" => "plan_pgen_susie.R"
+        case "PreparePgenBatches" => "prepare_pgen_susie.R"
+        case "RunPgenSusieBatch" => "run_pgen_susie_batch.R"
+      }
       assert(actual.head == "/opt/r/scripts/" + cli, "Unexpected CLI")
       for ((name, path) <- expectedFiles) {
         val flag = "--" + name.replace('_', '-')
@@ -131,8 +159,14 @@ if sys.argv[1].endswith('/prepare_pgen_susie.R'):
         assert(actual.contains("--" + name.replace('_', '-')) == includeOptional,
           "Incorrect optional file argument: " + name)
       }
+      if (taskName == "PlanPgenSusie") {
+        assert(actual.contains("--gene-map") == includeOptional, "Incorrect optional gene map argument")
+        val parameters = Files.readAllLines(cwd.resolve("plan/parameters.tsv")).asScala.toVector
+        val expected = "parameter\tvalue" +: parameterRows.map(_.mkString("\t"))
+        assert(parameters == expected, "Planner changed parameter metadata: " + parameters)
+      }
       if (taskName == "RunPgenSusieBatch") {
-        assert(actual.contains("--missing-code=-1"), "Negative missing code changed")
+        assert(!actual.exists(_.startsWith("--missing-code")), "Batch CLI received an obsolete missing code")
         val threadsIndex = actual.indexOf("--threads")
         assert(threadsIndex >= 0 && actual(threadsIndex + 1) == "1",
           "Thread limit did not reach the batch CLI")
@@ -147,11 +181,11 @@ if sys.argv[1].endswith('/prepare_pgen_susie.R'):
           "Allocated task memory did not reach the batch CLI")
       } else {
         assert(actual.find(_.startsWith("--min-call-rate=")).get.split("=", 2)(1).toDouble == 0.95,
-          "Call-rate threshold did not reach the QC CLI")
+          "Call-rate threshold did not reach " + taskName)
       }
       assert(actual.contains(if (includeOptional) "--mac=5" else "--mac=0"),
-        "MAC threshold did not reach the batch CLI")
-      assert(!actual.exists(_.contains("gs://")), "Unresolved cloud input reached the batch CLI")
+        "MAC threshold did not reach " + taskName)
+      assert(!actual.exists(_.contains("gs://")), "Unresolved cloud input reached " + taskName)
       assert(!Files.exists(cwd.resolve("PWNED")), "File or string argument executed shell code")
       println("Cromwell 85 " + taskName + " command localization passed (optional inputs=" + includeOptional + ")")
     } finally {

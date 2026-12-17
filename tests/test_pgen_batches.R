@@ -343,7 +343,7 @@ run_pgen_batch_tests <- function(repo_dir) {
   }
   run_cli("plan_pgen_susie.R", c("--phenotype-bed", "phenotypes file.bed", "--qtl-results",
                                 "qtl file.tsv", "--chromosomes-file", chr_path, "--cis-distance", "200",
-                                "--output-dir", "cli plan"))
+                                "--batch-size", "50", "--mac", "0", "--output-dir", "cli plan"))
   stopifnot(nrow(read_tsv("cli plan/expected_outcomes.tsv")) == 101L)
   emit()
   writeLines(c("2 summary.parquet", "1 summary.parquet", "1 summary.parquet"), "summaries list.txt")

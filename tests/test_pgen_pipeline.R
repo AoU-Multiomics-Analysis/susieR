@@ -118,9 +118,10 @@ run_pipeline_checks <- function() {
     c(1L, 1L)))
   base_batch_args <- c("--pgen", pgen, "--pvar", pvar, "--psam", psam,
                        "--qtl-results", qtl, "--covariates", covariates,
-                       "--cis-distance", "100",
+                       "--cis-distance", "100", "--mac", "0",
                        "--base-seed", "82", "--plink2", plink)
   additional_bed <- file.path(directory, "additional.tsv")
+  additional_minus_bed <- file.path(directory, "additional_minus.tsv")
   additional_ids <- c("chr1_3011_A_T", "chr2_1111_A_T", "chr1_1181_A_T")
   additional_samples <- rev(sample_ids[-1L])
   additional_values <- matrix(rbinom(3L * length(additional_samples), 2L, .3), nrow = 3L,
@@ -129,13 +130,15 @@ run_pipeline_checks <- function() {
   # duplicate cis profile keeps both records in the same high-purity set.
   additional_values[2L, ] <- value_at(1120L)[additional_samples]
   additional_values[1L, 3L] <- NA_real_
-  additional_values[3L, 5L] <- -1
-  readr::write_tsv(dplyr::bind_cols(tibble::tibble(
+  additional_values[3L, 5L] <- NA_real_
+  additional_table <- dplyr::bind_cols(tibble::tibble(
     variant_id = additional_ids, phenotype_id = c("outcomeB2", "outcomeA", "outcomeB1"),
-    feature_type = "SV"), tibble::as_tibble(additional_values)), additional_bed, na = "NA")
-  run_layout <- function(size, missing_code, additional = NULL, sample_mode = "provided") {
-    label <- paste0("layout_", size, "_", gsub("-", "minus", missing_code, fixed = TRUE),
-                    if (is.null(additional)) "" else "_additional",
+    feature_type = "SV"), tibble::as_tibble(additional_values))
+  readr::write_tsv(additional_table, additional_bed, na = "NA")
+  readr::write_tsv(additional_table, additional_minus_bed, na = "-1")
+  run_layout <- function(size, additional = NULL, sample_mode = "provided") {
+    label <- paste0("layout_", size,
+                    if (is.null(additional)) "" else paste0("_", basename(additional)),
                     if (sample_mode == "provided") "" else paste0("_", sample_mode))
     phenotype_input <- if (sample_mode == "provided") phenotype_bed else intersection_bed_file
     sample_args <- switch(sample_mode,
@@ -147,7 +150,7 @@ run_pipeline_checks <- function() {
     invoke("plan_pgen_susie.R", c(
       "--phenotype-bed", phenotype_input, "--qtl-results", qtl,
       "--pgen-manifest", pgen_manifest, "--cis-distance", "100",
-      "--batch-size", as.character(size), "--gene-map", gene_map,
+      "--batch-size", as.character(size), "--mac", "0", "--gene-map", gene_map,
       "--output-dir", plan_dir), paste0(label, "_plan"))
     stopifnot("Planner must emit typed chromosome index metadata" =
                 file.exists(file.path(plan_dir, "batch_chromosome_indices.json")))
@@ -165,7 +168,7 @@ run_pipeline_checks <- function() {
         sample_args,
         if (!is.null(additional)) c("--additional-genotypes", additional),
         "--worklist", worklists[[i]], "--phenotype-bed", beds[[i]],
-        paste0("--missing-code=", missing_code), "--output-dir", batch_dirs[[i]]),
+        "--output-dir", batch_dirs[[i]]),
         paste0(label, "_batch_", i))
       work <- readr::read_tsv(worklists[[i]], show_col_types = FALSE)
       source_reader <- openPgenReader(pgen, pvar, psam)
@@ -247,15 +250,15 @@ run_pipeline_checks <- function() {
   }
   # These checks fail before a missing-file/URI can reach PLINK.
   invoke("run_pgen_susie_batch.R", c(base_batch_args, "--pgen", "gs://bucket/unlocalized.pgen",
-    "--worklist", gene_map, "--phenotype-bed", phenotype_bed, "--missing-code=NA",
+    "--worklist", gene_map, "--phenotype-bed", phenotype_bed,
     "--output-dir", file.path(directory, "invalid")), "cloud_path", "localization error")
   invoke("run_pgen_susie_batch.R", c(base_batch_args, "--sample-list", "gs://bucket/unlocalized.samples",
-    "--worklist", gene_map, "--phenotype-bed", phenotype_bed, "--missing-code=NA",
+    "--worklist", gene_map, "--phenotype-bed", phenotype_bed,
     "--output-dir", file.path(directory, "invalid_samples")), "cloud_samples", "localization error")
-  additional_pair <- run_layout(2L, "NA", additional_bed)
-  additional_single <- run_layout(1L, "NA", additional_bed)
-  additional_minus <- run_layout(2L, "-1", additional_bed)
-  stopifnot("Missing code must not change merged fits" =
+  additional_pair <- run_layout(2L, additional_bed)
+  additional_single <- run_layout(1L, additional_bed)
+  additional_minus <- run_layout(2L, additional_minus_bed)
+  stopifnot("NA and -1 in additional genotypes must give identical fits" =
     identical(additional_pair$fits, additional_minus$fits))
   stopifnot("Additional features must not depend on batch size" =
     identical(additional_pair$fits, additional_single$fits))
@@ -270,26 +273,23 @@ run_pipeline_checks <- function() {
     stopifnot(setequal(intersect(actual_ids, additional_ids), expected_additional),
       !any(setdiff(additional_ids, expected_additional) %in% actual_ids))
   }
-  first <- run_layout(2L, "NA")
-  single <- run_layout(1L, "NA")
-  hundred <- run_layout(100L, "NA")
+  first <- run_layout(2L)
+  single <- run_layout(1L)
+  hundred <- run_layout(100L)
   stopifnot(identical(first$fits, single$fits), identical(first$fits, hundred$fits))
-  first_minus <- run_layout(2L, "-1")
-  single_minus <- run_layout(1L, "-1")
-  stopifnot(identical(first_minus$fits, single_minus$fits),
-    "Native PGEN fits must not depend on the CLI missing-code flag" =
-      identical(first$fits, first_minus$fits))
   compare_summary <- function(left, right) {
     columns <- setdiff(names(left), "batch_id")
     left <- dplyr::arrange(left[columns], gene_id, outcome_id, dplyr::across(dplyr::everything()))
     right <- dplyr::arrange(right[columns], gene_id, outcome_id, dplyr::across(dplyr::everything()))
     stopifnot(identical(as.data.frame(left), as.data.frame(right)))
   }
+  compare_summary(additional_pair$summary, additional_minus$summary)
+  compare_summary(additional_pair$credible_sets, additional_minus$credible_sets)
   compare_summary(first$summary, single$summary)
   compare_summary(first$credible_sets, single$credible_sets)
   for (additional in list(NULL, additional_bed)) {
-    inferred <- run_layout(100L, "NA", additional, sample_mode = "inferred")
-    explicit <- run_layout(100L, "NA", additional, sample_mode = "explicit_intersection")
+    inferred <- run_layout(100L, additional, sample_mode = "inferred")
+    explicit <- run_layout(100L, additional, sample_mode = "explicit_intersection")
     stopifnot("Automatic and explicit intersection cohorts must give identical fits" =
       identical(inferred$fits, explicit$fits))
     compare_summary(inferred$summary, explicit$summary)
@@ -300,15 +300,12 @@ run_pipeline_checks <- function() {
       character(1))
     stopifnot(identical(inferred_hashes, explicit_hashes))
   }
-  # Native PGEN-only reads use NA missing semantics for either CLI flag.
-  # A -1 Tabix reference would keep all-missing and zero-ALT rows during the
-  # pre-imputation filter. Use NA to compare the same retained variants and seeds.
-  for (missing_code in c("NA", "-1")) {
-    doses <- hardcalls
-    dosage_tsv <- file.path(directory, paste0("reference_", missing_code, ".tsv"))
+  # Compare the same PGEN fits with both missing values in the Tabix files.
+  for (missing_value in c("NA", "-1")) {
+    dosage_tsv <- file.path(directory, paste0("reference_", missing_value, ".tsv"))
     readr::write_tsv(dplyr::bind_cols(
       tibble::tibble(CHROM = "1", POS = positions, REF = refs, ALT = alts),
-      tibble::as_tibble(doses)), dosage_tsv, na = "NA")
+      tibble::as_tibble(hardcalls)), dosage_tsv, na = missing_value)
     dosage_bgz <- paste0(dosage_tsv, ".bgz")
     Rsamtools::bgzip(dosage_tsv, dosage_bgz, overwrite = TRUE)
     Rsamtools::indexTabix(dosage_bgz, seq = 1L, start = 2L, end = 2L, skip = 1L)
@@ -320,13 +317,12 @@ run_pipeline_checks <- function() {
       dplyr::select(data$expression_matrix, -1, -2, -3), data$phenotype_meta,
       data$sample_metadata, quant_method = "gene_counts", reformat = FALSE)
     stopifnot(identical(se, legacy_se))
-    expected_fits <- if (missing_code == "NA") first$fits else first_minus$fits
     for (id in phenotype_ids) {
       gene_id <- readr::read_tsv(gene_map, show_col_types = FALSE)$gene_id[match(id, phenotype_ids)]
       reference <- .pgenGeneWithSeed(geneOutcomeSeed(82L, gene_id, id),
         finemapPhenotype(id, se, dosage_bgz, data$covariates_matrix, 100))
-      stopifnot(identical(reference, expected_fits[[id]]))
-      if (missing_code == "NA") {
+      stopifnot(identical(reference, first$fits[[id]]))
+      if (missing_value == "NA") {
         # Recreate the old per-gene task: its BED contains every selected outcome
         # for this gene, so LoadData supplies their union to each outcome.
         gene_ids <- phenotype_ids[readr::read_tsv(gene_map, show_col_types = FALSE)$gene_id == gene_id]

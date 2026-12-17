@@ -118,7 +118,6 @@ readPgenPreparationWorklist <- function(path, cis_distance) {
 }
 
 preparePgenBatches <- function(opt) {
-  if (is.null(opt$mac)) opt$mac <- 0
   if (is.null(opt$min_call_rate)) opt$min_call_rate <- .95
   if (is.null(opt$plink2)) opt$plink2 <- "plink2"
   if (is.null(opt$plink_memory_mb)) opt$plink_memory_mb <- 1024

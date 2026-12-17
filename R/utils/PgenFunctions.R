@@ -196,10 +196,19 @@ openPgenReader <- function(pgen_path, pvar_path, psam_path, sample_ids = NULL) {
   sort(lookup$indices[seq.int(left, right)])
 }
 
+.validatePgenMissingCode <- function(missing_code) {
+  if (!is.character(missing_code) || length(missing_code) != 1L ||
+      is.na(missing_code) || !missing_code %in% c("NA", "-1")) {
+    stop("missing_code must be \"NA\" or \"-1\"", call. = FALSE)
+  }
+  invisible(TRUE)
+}
+
 # Decode physical variant indices. Return retained indices as well as values so
 # duplicate variant names and all-missing exclusions cannot change row mapping.
 readPgenVariants <- function(reader, variant_indices, sample_ids = NULL,
-                             as_double = TRUE, missing_code = "NA", meanimpute = TRUE) {
+                             as_double = TRUE, missing_code = "NA", meanimpute = TRUE,
+                             use_dosages = FALSE) {
   if (!is.environment(reader) || !inherits(reader, "PgenReader")) {
     stop("reader must be a PgenReader", call. = FALSE)
   }
@@ -224,10 +233,10 @@ readPgenVariants <- function(reader, variant_indices, sample_ids = NULL,
   if (!is.logical(meanimpute) || length(meanimpute) != 1L || is.na(meanimpute)) {
     stop("meanimpute must be TRUE or FALSE", call. = FALSE)
   }
-  if (!is.character(missing_code) || length(missing_code) != 1L ||
-      is.na(missing_code) || !missing_code %in% c("NA", "-1")) {
-    stop("missing_code must be \"NA\" or \"-1\"", call. = FALSE)
+  if (!is.logical(use_dosages) || length(use_dosages) != 1L || is.na(use_dosages)) {
+    stop("use_dosages must be TRUE or FALSE", call. = FALSE)
   }
+  .validatePgenMissingCode(missing_code)
   pgen <- reader$pgen
   sample_order <- reader$sample_order
   selected_ids <- reader$sample_ids
@@ -249,7 +258,7 @@ readPgenVariants <- function(reader, variant_indices, sample_ids = NULL,
     }
   }
   if (!length(indices)) {
-    result <- matrix(if (meanimpute || as_double) numeric() else integer(),
+    result <- matrix(if (meanimpute || use_dosages || as_double) numeric() else integer(),
       nrow = 0L, ncol = length(selected_ids), dimnames = list(NULL, selected_ids))
     return(list(genotypes = result, variant_indices = integer()))
   }
@@ -271,6 +280,9 @@ readPgenVariants <- function(reader, variant_indices, sample_ids = NULL,
       }
     }
     region <- reader$variants[indices, , drop = FALSE]
+  } else if (use_dosages) {
+    # The fit needs stored dosages even when MAF or a merge defers imputation.
+    genotypes <- pgenlibr::ReadList(pgen, indices, meanimpute = FALSE)
   } else {
     genotypes <- pgenlibr::ReadIntList(pgen, indices)
   }
@@ -284,10 +296,11 @@ readPgenVariants <- function(reader, variant_indices, sample_ids = NULL,
 # Window reads keep the existing matrix-only interface and empty-window error.
 readPgenWindow <- function(reader, chrom, start, end,
                            as_double = FALSE, missing_code = "NA",
-                           meanimpute = FALSE, sample_ids = NULL) {
+                           meanimpute = FALSE, sample_ids = NULL, use_dosages = FALSE) {
   indices <- .pgenWindowIndices(reader, chrom, start, end)
   result <- readPgenVariants(reader, indices, sample_ids = sample_ids,
-    as_double = as_double, missing_code = missing_code, meanimpute = meanimpute)
+    as_double = as_double, missing_code = missing_code, meanimpute = meanimpute,
+    use_dosages = use_dosages)
   if (!length(result$variant_indices)) stop("No variant with alt alleles", call. = FALSE)
   result$genotypes
 }

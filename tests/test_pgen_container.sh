@@ -42,6 +42,8 @@ echo 'TEST exported PIPs against native fitted PIPs'
 Rscript tests/run_susie_output_tests.R .
 echo 'TEST concise PGEN progress and detailed gene logs'
 Rscript tests/test_pgen_logging.R .
+echo 'TEST trait selection and merged genotypes with a known causal variant'
+Rscript tests/run_susier2_regressions.R .
 echo 'SMOKE one PLINK extraction, one SuSiE fit, and aggregation'
 Rscript tests/test_pgen_smoke.R .
 if [[ "$full_checks" != "true" ]]; then

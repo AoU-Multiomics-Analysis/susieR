@@ -12,14 +12,14 @@ Copy [the input example](../examples/inputs/SusieR2.inputs.json) and replace eac
 |---|---|---|
 | `PgenManifest` | File | Headered TSV with chromosome and matching PGEN, PVAR, and PSAM locations. Replaces the previous `ChromosomePgens` array input. |
 | `PhenotypeBed` | File | Phenotype BED with its original header, first four feature columns, and sample columns. |
-| `QtlResults` | File | QTL results for the existing phenotype selection rules (`qval < 0.05`). |
+| `QtlResults` | File | Supply `phenotype_id` and `qval`. The planner selects traits with a numeric `qval < 0.05`. Blank fields and `NA` are missing. Other nonnumeric values and values outside 0 to 1 stop selection. |
 | `Covariates` | File | Covariate table for the existing data loader. |
-| `SampleList` | Optional File | Explicit sample list for the existing data loader. If omitted, use the genotype/phenotype sample-ID intersection in PSAM order. |
-| `LegacyMissingCode` | String, required | Use `NA` or `-1`. Specify how the legacy genotype code represents missing values. The workflow does not infer this policy. |
+| `SampleList` | Optional File | Supply a header and unique IDs in the first column. The fit uses list order. If omitted, the fit uses shared genotype and phenotype IDs in PSAM order. |
+| `LegacyMissingCode` | String, required | Use `NA` or `-1`. The workflow records this setting. Both settings treat missing calls the same way during fitting. |
 | `GeneMap` | Optional File | TSV with `phenotype_id` and `gene_id`. Without this input, each selected phenotype is its own gene and outcome. |
-| `Ancestry` | Optional File | Ancestry table for ancestry MAF filtering. |
-| `VariantList` | Optional File | Variant selection list, with the existing loader's selection rules. |
-| `AdditionalGenotypes` | Optional File | Additional genotype BED for the existing data loader. |
+| `Ancestry` | Optional File | Supply unique `research_id` values and an `ancestry_pred_other` column. A positive `MAF` requires this file unless you supply `VariantList`. |
+| `VariantList` | Optional File | Supply one ID per line, for example `chr1_101_A_C`. The optional header can be `variant`, `variants`, `variant_id`, `id`, or `snp`, in any letter case. This list takes precedence over ancestry MAF. |
+| `AdditionalGenotypes` | Optional File | Supply a tab-separated file with a header. The first three columns contain the variant ID, phenotype ID and feature type, in that order. Each subsequent column contains numeric values for one sample. |
 | `MAC` | Integer, default `0` | Minimum minor allele count for PGEN variants. `0` disables this filter. |
 | `MinCallRate` | Float, default `0.95` | Minimum fraction of input samples with called genotypes. For diploid autosomes this is `AN / (2 × sample count)`. `0` disables this filter. |
 
@@ -81,14 +81,19 @@ For cached fits, cache access and preparation are included in the
 outcome logs and tables. A guarded recomputation adds its stages to the earlier
 cache-check time. No-cache timing scopes retain their existing behavior.
 
-Active ancestry MAF filtering needs the original full-cohort calls before
-imputation. That input path retains the raw read, filters the variants, and
-then reads variants with missing calls through native imputation on the fit
-samples. Inputs with additional genotypes retain their existing merged-matrix
-preparation. Temporary subset readers close after each call. `ReadList()` uses
-stored dosages, so native imputation expects the input dosages to match the
-integer hard calls. PGEN-only filtering uses `NA` missing calls before native
-imputation, so the legacy `-1` sentinel cannot cancel observed ALT counts.
+The fit reads stored PGEN dosages, including fractional values. Ancestry MAF
+uses observed dosages from the full genotype cohort before imputation. A
+variant must exceed the threshold in at least one ancestry group. Samples
+without an assignment and samples in `oth` do not contribute to this test.
+Variant lists retain each matching PGEN row in file order. The fit keeps
+matrix dimensions when only one variant passes.
+
+For merged fits, the workflow treats `-1`, `NA`, `.` and blank additional
+genotype cells as missing. Invalid text stops the run. Missing calls cannot
+cancel an observed ALT allele. The workflow removes rows with no observed
+ALT calls after rounding the primary dosages. For additional features, it
+keeps rows with at least one observed nonzero value. It replaces a missing
+value with the mean of the observed values in that row for the final cohort.
 
 ## Settings
 
@@ -154,7 +159,7 @@ Preparation uses PLINK's native `--mac`, `--geno` and `--nonfounders` filters. `
 
 Each unique selected triplet has one shared QC run, followed by one extraction per assigned batch. QC uses three PLINK commands: count reporting, native filter selection, and writing the retained records. Temporary row IDs prevent duplicate or missing raw variant IDs from selecting the wrong records. Retained PVAR records and PSAM contents are preserved. Fresh counts are in `GenotypeQcCounts`; original INFO annotations remain unchanged. Unsupported records outside the analysed windows are kept with QC marked as not applied. The existing reader still rejects unsupported variants if an analysed window selects them.
 
-Set both `MAC = 0` and `MinCallRate = 0` to skip shared QC. Preparation still extracts the planned subsets from the original files. `MAC` must be a nonnegative integer; `MinCallRate` must be from 0 to 1. A filter that removes all supported variants stops with a clear error. SuSiE workers open their prepared subsets directly and do not run PLINK or repeat QC. The existing ancestry MAF or variant-list filter runs during fitting; it cannot restore a variant removed by shared QC. `AdditionalGenotypes` keeps its existing handling.
+Set both `MAC = 0` and `MinCallRate = 0` to skip shared QC. Preparation still extracts the planned subsets from the original files. `MAC` must be a nonnegative integer; `MinCallRate` must be from 0 to 1. A filter that removes all supported variants stops with a clear error. SuSiE workers open their prepared subsets directly and do not run PLINK or repeat QC. The ancestry MAF or variant-list filter runs during fitting. It cannot restore a variant removed by shared QC. The worker merges features from `AdditionalGenotypes` after it filters the PGEN rows.
 
 Gene provenance binds the shared QC report, source file records, exact worklist, shard hashes, cis windows and ordered sample cohort. A mismatch is rejected before phenotype loading or fitting. These reports are structured outputs, not JSON argument configurations. For standalone preparation, call `prepare_pgen_susie.R` with named genotype arguments and a task-local `--worklists-file` containing readable local worklist paths. Use a new or empty output directory; existing products are rejected to prevent stale shards or QC reports. Give its subset triplet and `--prepared-batch-manifest` to the batch CLI, with `--mac 0`. When preparation applied shared QC, also supply its `--genotype-qc-report`; the worker requires this companion file to verify the recorded thresholds. Direct batch calls without the preparation manifest retain their previous extraction behavior.
 
@@ -234,6 +239,16 @@ The column is carried through per-gene, batch, and combined compact files.
 Older fits or compact files without recorded MAF receive numeric missing
 values. The full variant, LBF, and credible-set table schemas stay unchanged.
 Recording MAF does not change model inputs, PIPs, credible sets, or effects.
+
+When a fit has fewer than ten predictors and a retained credible set, the
+export includes the fitted probabilities, set membership and log Bayes
+factors. Unused effect columns contain numeric `NA` values. The outcome
+index reports the number of exported sets. A fit without a retained set
+still has an index entry and an RDS record.
+
+If an older export lost a credible set from a valid small fit, regenerate
+the tables and index from the saved fit. If filtering removed a predictor
+or sample order changed the adjustment, fit the affected outcome again.
 
 **Output correction, 2026-11-09:** Earlier exporters put the assigned effect's
 alpha value in `pip`. Full-table variants outside retained credible sets
@@ -325,7 +340,9 @@ receive numeric missing values when formatted or aggregated. A mixed set of old
 and new files retains the known scales and leaves the old scales missing. The
 aggregator does not estimate a missing scale from the fitted error variance.
 
-For `AdditionalGenotypes`, each gene uses the union of feature rows for its selected phenotype IDs. Every outcome for that gene receives the same union, as in the legacy per-gene task. Features from other genes are excluded. Source row order, sample order, and missing codes are preserved. A gene with no matching rows still uses the additional file's sample columns for the legacy sample intersection.
+For `AdditionalGenotypes`, each gene uses the union of feature rows for its selected phenotype IDs. Each outcome for the gene receives the same rows in source order. A gene with no matching rows still uses the sample columns of this file to restrict the cohort.
+
+Sample IDs must match exactly. The IDs `X123`, `123` and `00123` refer to different samples. The workflow rank-normalizes expression before the additional sample restriction. It then aligns expression, genotypes and covariates in the same order and adjusts them on the final cohort.
 
 An explicitly associated additional variant keeps its supplied chromosome, including when it differs from the gene's chromosome. In the variant summary, `chromosome` describes the variant. In the outcome index, `chromosome` describes the gene. Aggregation checks each value against the corresponding identity.
 
@@ -352,6 +369,11 @@ The tests reject workflow-scope file writers. They also render and run every tas
 
 Normal image builds check CPU detection in a container limited to one CPU. They also run thread-setting tests, the standalone MAC check, the shared QC count tests, and one small installed-code smoke test: 48 samples, shared preparation, one cis-window extraction, one SuSiE fit, and aggregation. They check count and call-rate boundaries, duplicate IDs, retained phase/dosage, source hashes, extracted genotypes, inferred sample order, model outputs, timing records, thread settings, and reusable manifests. The full regression and legacy parity suites remain available. To run them in GitHub Actions, start the **SuSiE PGEN image CI** workflow manually and enable `full_checks`. To run them in an existing image, use `bash tests/test_pgen_container.sh --full`. Automatic image builds still require a change to source installed in the image.
 
-Every image smoke run also checks exported primary and full-table PIPs against
-a real multi-effect fitted model. This check includes non-CS variants,
-cached extraction, and a Parquet write/read round trip.
+Each image smoke run compares PIPs in the primary and full tables with the
+original multi-effect fit. It checks variants outside credible sets and
+cached extraction. Each run also checks the input parsers and fits with one to ten
+predictors. The merged genotype test uses 100 retained samples and a known
+causal variant. It compares both missing codes and different sample orders
+with a direct SuSiE fit after independent covariate adjustment. A second fit
+checks that two identical predictors share a credible set. The tests read
+the saved RDS, outcome index and Parquet files to verify the exported values.

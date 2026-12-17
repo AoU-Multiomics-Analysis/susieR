@@ -112,6 +112,8 @@ run_finemap_path_tests <- function(repo_dir = ".") {
 
   set.seed(583L)
   sample_ids <- paste0("s", seq_len(180L))
+  # These are distinct IDs even when a dosage header parser infers numbers.
+  sample_ids[1:6] <- c("001", "1", "NA", "X123", "123", "1e2")
   covariates <- matrix(rnorm(180L * 3L), nrow = 180L,
                        dimnames = list(sample_ids, paste0("c", seq_len(3L))))
   design <- cbind(covariates, 1)
@@ -164,8 +166,8 @@ run_finemap_path_tests <- function(repo_dir = ".") {
     y <- hat %*% trait[match(samples, trait_samples)]
     names(y) <- samples
     gt <- raw_genotypes[, samples, drop = FALSE]
-    gt <- gt[rowSums(round(gt, 0), na.rm = TRUE) != 0, , drop = FALSE]
     gt[gt == -1] <- NA_real_
+    gt <- gt[rowSums(round(gt, 0), na.rm = TRUE) != 0, , drop = FALSE]
     all_missing <- rowSums(!is.na(gt)) == 0L
     means <- rowMeans(gt, na.rm = TRUE)
     means[is.na(means)] <- 0
@@ -206,8 +208,8 @@ run_finemap_path_tests <- function(repo_dir = ".") {
   set.seed(159L)
   actual <- finemapPhenotype("gene1", se, genotype, covariates_reordered, 1000L)
   compare_fit(expected, actual)
-  stopifnot("An entirely missing legacy predictor must not report observed MAF zero" =
-              is.na(actual$cohort_maf[match(rownames(genotype)[[5L]], actual$variant_id)]))
+  stopifnot("An entirely missing legacy predictor must be excluded" =
+              !rownames(genotype)[[5L]] %in% actual$variant_id)
   assert_flag_table(actual$covariate_explained_variants)
   stopifnot(identical(expected_rng, .Random.seed))
 
@@ -231,9 +233,11 @@ run_finemap_path_tests <- function(repo_dir = ".") {
   data.table::fwrite(dosage, dosage_tsv, sep = "\t", quote = FALSE, na = "NA", nThread = 1L)
   dosage_bgz <- Rsamtools::bgzip(dosage_tsv, dest = paste0(dosage_tsv, ".bgz"), overwrite = TRUE)
   Rsamtools::indexTabix(dosage_bgz, seq = 1L, start = 2L, end = 2L, skip = 1L, zeroBased = FALSE)
+  set.seed(159L)
+  compare_fit(expected, finemapPhenotype("gene1", se, dosage_bgz, covariates_reordered, 1000L))
   reusable <- prepareReusableGenotype(c("gene1", "gene2"), se, dosage_bgz,
                                        covariates_reordered, 1000L)
-  stopifnot(!is.null(reusable))
+  stopifnot(identical(reusable$sample_ids, sample_ids))
   for (trait in c("gene1", "gene2")) {
     y <- if (trait == "gene1") phenotype else phenotype_2
     set.seed(123L)

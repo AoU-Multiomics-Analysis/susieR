@@ -2,12 +2,25 @@
 # cross-validation entrypoint scripts. These functions convert Terra/WDL input
 # files into matrices, metadata tables, and lists expected by the SuSiE code.
 
-# Read an optional single-column variant allowlist and return variant IDs.
+# R can convert incomplete exponents such as '1e-' to a number.
+.decimal_pattern <- "^[+-]?([0-9]+\\.?[0-9]*|\\.[0-9]+)([eE][+-]?[0-9]+)?$"
+
+# Read IDs as text so that a headerless file keeps its first variant.
 ImportVariantList <- function(VariantListPath) {
-    VariantList <- readr::read_tsv(VariantListPath) %>% 
-                        dplyr::rename('variants'  = 1) %>% 
-                        pull(variants)
-    VariantList
+  tbl <- suppressWarnings(readr::read_tsv(
+    VariantListPath, col_names = FALSE, trim_ws = TRUE,
+    col_types = readr::cols(.default = readr::col_character())
+  ))
+  if (ncol(tbl) != 1L || nrow(readr::problems(tbl))) {
+    stop("VariantList must contain one column of variant IDs", call. = FALSE)
+  }
+  ids <- tbl[[1L]]
+  headers <- c("variant", "variants", "variant_id", "id", "snp")
+  if (length(ids) && tolower(ids[[1L]]) %in% headers) ids <- ids[-1L]
+  if (!length(ids) || anyNA(ids) || any(!nzchar(ids)) || any(grepl("[[:space:]]", ids))) {
+    stop("VariantList must contain nonempty variant IDs without spaces", call. = FALSE)
+  }
+  ids
 }
 
 # Read plain TSV fields as text and use the original base type conversion.
@@ -103,13 +116,34 @@ importQtlmapCovariates <- function(covariates_path,load_colnames = FALSE,
 }
 
 # Load tensorQTL permutation output and add the fields expected downstream.
-importQtlmapPermutedPvalues <- function(perm_path){
-  tbl = read.table(perm_path, check.names = FALSE, header = TRUE, stringsAsFactors = FALSE) %>%
+importQtlmapPermutedPvalues <- function(perm_path) {
+  # Keep empty TSV fields in place. Also accept space-delimited tables.
+  header <- readLines(perm_path, n = 1L, warn = FALSE)
+  sep <- if (length(header) && grepl("\t", header, fixed = TRUE)) "\t" else ""
+  columns <- scan(text = header, what = "", sep = sep, na.strings = character(), quiet = TRUE)
+  if (sum(columns == "qval") != 1L || sum(columns == "phenotype_id") != 1L) {
+    stop("QTL results must have one qval and one phenotype_id column", call. = FALSE)
+  }
+  tbl <- read.table(
+    perm_path, sep = sep, check.names = FALSE, header = TRUE, row.names = NULL, comment.char = "",
+    stringsAsFactors = FALSE, colClasses = c(phenotype_id = "character", qval = "character")
+  )
+  # read.table can interpret an extra field as a row name and shift the qval column.
+  if (ncol(tbl) != length(columns)) {
+    stop("QTL data rows must match the header width", call. = FALSE)
+  }
+  raw <- trimws(tbl$qval)
+  raw[raw %in% c("", "NA")] <- NA_character_
+  values <- suppressWarnings(as.numeric(raw))
+  invalid <- which(!is.na(raw) & (!grepl(.decimal_pattern, raw) | !is.finite(values) |
+                                  values < 0 | values > 1))
+  if (length(invalid)) {
+    stop("Invalid qval at data row ", invalid[[1L]],
+         ". Use a number from 0 to 1, NA, or an empty field.", call. = FALSE)
+  }
+  tbl %>%
     dplyr::as_tibble() %>%
-    dplyr::mutate(p_fdr = qval) %>% 
-    #dplyr::mutate(p_fdr = p.adjust(pval_beta, method = "fdr")) %>%
-    dplyr::mutate(group_id = phenotype_id)
-  return(tbl)
+    dplyr::mutate(qval = .env$values, p_fdr = qval, group_id = phenotype_id)
 }
 
 parseLeafCutterClusterId <- function(phenotype_ids) {
@@ -176,11 +210,12 @@ selectTopPhenotypePerCluster <- function(phenotype_table, preferred_pvalue_colum
 # Group samples by ancestry and create balanced cross-validation fold IDs.
 CreateCVFoldsMetadata <- function(SampleMetadataPath,AncestryDf,nFolds = 5) {
 require(caret)
-SampleMetadata <- readr::read_tsv(SampleMetadataPath) %>% 
+SampleMetadata <- readr::read_tsv(SampleMetadataPath, col_types = readr::cols(.default = "c"),
+                                  na = character()) %>%
         dplyr::rename('sample_id' =1 ) %>% 
         mutate(genotype_id = sample_id,qtl_group = 'ALL') %>% 
-        mutate(sample_id = as.numeric(sample_id),genotype_id = as.character(genotype_id))  %>%
-        left_join(AncestryDf,by = c('sample_id' = 'research_id')) %>% 
+        left_join(mutate(AncestryDf, research_id = as.character(research_id)),
+                  by = c('sample_id' = 'research_id')) %>%
         group_by(ancestry_pred_other) %>%
         group_modify(~ {
             .x$fold <- createFolds(seq_len(nrow(.x)), k = nFolds, list = FALSE)
@@ -193,10 +228,9 @@ SampleMetadata
 # Load sample ancestry labels used for per-ancestry MAF filtering and CV folds.
 LoadAncestryData <- function(AncestryPath) {
 message('Loading ancestry data')
-AncestryDat <- readr::read_tsv(AncestryPath) %>% 
-    select(research_id,ancestry_pred_other) %>%
-    mutate(research_id = as.numeric(research_id))
-AncestryDat
+readr::read_tsv(AncestryPath, col_types = readr::cols_only(
+    research_id = "c", ancestry_pred_other = "c"), na = character()) %>%
+    mutate(ancestry_pred_other = na_if(na_if(ancestry_pred_other, ""), "NA"))
 }
 
 # Load the serialized CV metadata/PC object generated by PrepSusieCVPCs.R.
@@ -209,9 +243,53 @@ CVDat <- readRDS(CVobj)
 # Load extra genotype features, such as structural variants, for optional
 # inclusion in fine-mapping.
 ImportAdditionalGenotypes <- function(AdditionalGenotypesBed) {
-AdditionalGenotypes <- fread(AdditionalGenotypesBed,header = TRUE) %>% 
-    dplyr::rename('variant_id' = 1,'phenotype_id' = 2,'feature_type' = 3)
-AdditionalGenotypes
+  # Only sample values have missing codes. Keep IDs such as 001 and NA intact.
+  features <- readr::read_tsv(
+    AdditionalGenotypesBed, col_types = readr::cols(.default = readr::col_character()),
+    na = character(), name_repair = "minimal", trim_ws = FALSE, progress = FALSE
+  )
+  if (ncol(features) < 4L || nrow(readr::problems(features)) > 0L) {
+    stop("Additional genotypes require three metadata fields and one or more sample fields per row",
+         call. = FALSE)
+  }
+  names(features)[1:3] <- c("variant_id", "phenotype_id", "feature_type")
+  samples <- names(features)[-(1:3)]
+  .validatePgenSampleIds(trimws(samples, whitespace = "[ \t]"), "Additional genotype sample IDs")
+  if (anyDuplicated(names(features))) {
+    stop("Additional genotype sample IDs conflict with metadata columns", call. = FALSE)
+  }
+  if (any(!nzchar(trimws(features$variant_id))) || any(!nzchar(trimws(features$phenotype_id)))) {
+    stop("Additional genotypes require nonempty variant and phenotype IDs", call. = FALSE)
+  }
+  # Parse once before selecting genes. A character column in data.matrix()
+  # would encode calls as factor levels that vary with the selected rows.
+  features[samples] <- purrr::map(seq.int(4L, ncol(features)), function(column) {
+    values <- trimws(features[[column]])
+    values[values %in% c("", "NA", ".")] <- NA_character_
+    calls <- suppressWarnings(as.double(values))
+    invalid <- which(!is.na(values) & (!grepl(.decimal_pattern, values) | !is.finite(calls)))
+    if (length(invalid)) {
+      stop("Invalid additional genotype at data row ", invalid[[1L]],
+           ", column ", column, ". Expected a finite number, NA, . or an empty field.",
+           call. = FALSE)
+    }
+    calls
+  })
+  features
+}
+
+# Keep sample columns for the intersection even when a gene has no extra rows.
+additionalGenotypesForGene <- function(additional_table, phenotype_ids) {
+  if (is.null(additional_table)) return(NULL)
+  calls <- additional_table |>
+    dplyr::filter(.data$phenotype_id %in% .env$phenotype_ids) |>
+    dplyr::select(-2, -3) |>
+    tibble::column_to_rownames("variant_id") |>
+    as.matrix()
+  # as.matrix() defaults to logical when the data frame has no rows.
+  if (!nrow(calls)) storage.mode(calls) <- "double"
+  if (!is.numeric(calls)) stop("Additional genotype values must be numeric", call. = FALSE)
+  calls
 }
 
 reportPhenotypeIdPreview <- function(phenotype_ids, label, max_ids = 20) {
@@ -325,7 +403,7 @@ LoadData <- function(opt_list) {
         }
         data.table::set(expression_matrix, j = seq_len(4L), value = as.list(pgen_metadata))
     }
-    if (infer_samples) {
+    if (infer_samples || !is.null(opt_list$sample_meta)) {
         # fread treats a literal NA header as missing. Keep exact TSV headers
         # for sample inference without changing its parsing of phenotype values.
         molecular_headers <- names(readr::read_tsv(
@@ -336,7 +414,9 @@ LoadData <- function(opt_list) {
         if (length(molecular_headers) != ncol(expression_matrix)) {
             stop("Molecular trait headers do not match the matrix columns", call. = FALSE)
         }
-        .validatePgenSampleIds(opt_list$genotype_sample_ids, "Genotype sample IDs")
+        if (infer_samples) {
+            .validatePgenSampleIds(opt_list$genotype_sample_ids, "Genotype sample IDs")
+        }
         .validatePgenSampleIds(molecular_headers[-(1:4)], "Molecular trait sample IDs")
         names(expression_matrix) <- molecular_headers
     }
@@ -347,17 +427,13 @@ LoadData <- function(opt_list) {
     
     if(!is.null(opt_list$cv_meta)) {
         covariates_matrix = importQtlmapCovariates(opt_list$covariates,load_colnames = TRUE,
-                                                  validate_sample_ids = infer_samples)
+                                                  validate_sample_ids = TRUE)
     } else {
         covariates_matrix = importQtlmapCovariates(opt_list$covariates,load_colnames = FALSE,
-                                                  validate_sample_ids = infer_samples)
+                                                  validate_sample_ids = TRUE)
     }
     exclude_cov = apply(covariates_matrix, 2, sd) != 0
-    if (infer_samples) {
-        covariates_matrix = covariates_matrix[,exclude_cov, drop = FALSE]
-    } else {
-        covariates_matrix = covariates_matrix[,exclude_cov]
-    }
+    covariates_matrix <- covariates_matrix[, exclude_cov, drop = FALSE]
 
     # Convert BED columns into phenotype metadata required by eQTLUtils.
     # Use the interval midpoint so 1 bp site/TSS intervals and already-expanded
@@ -397,10 +473,13 @@ LoadData <- function(opt_list) {
           stop('Sample metadata missing')
         }  
     if (!is.null(opt_list$sample_meta)) {
-            sample_metadata <-  readr::read_tsv(opt_list$sample_meta) %>% 
-                dplyr::rename('sample_id' =1 ) %>% 
-                mutate(genotype_id = sample_id,qtl_group = 'ALL') %>% 
-                mutate(sample_id = as.character(sample_id),genotype_id = as.character(genotype_id))
+            sample_metadata <- readr::read_tsv(
+                opt_list$sample_meta, col_types = readr::cols(.default = "c"),
+                na = character()
+            ) %>%
+                dplyr::rename(sample_id = 1) %>%
+                dplyr::mutate(genotype_id = sample_id, qtl_group = "ALL")
+            .validatePgenSampleIds(sample_metadata$sample_id, "SampleList IDs")
             }else if (infer_samples) {
             sample_metadata <- inferPgenSampleMetadata(
                 opt_list$genotype_sample_ids, names(expression_matrix)[-(1:4)],
@@ -482,11 +561,8 @@ LoadData <- function(opt_list) {
         # Additional genotypes are subset to phenotypes being fine-mapped and
         # stored as a variant x sample matrix before merging into dosage data.
         message('Loading additional genotypes')
-        additional_genotypes <- ImportAdditionalGenotypes(opt_list$AdditionalGenotypesBed)  %>% 
-            filter(phenotype_id %in% phenotype_list$phenotype_id) %>% 
-            dplyr::select(-2,-3) %>% 
-            tibble::column_to_rownames('variant_id') %>% 
-            data.matrix()
+        additional_genotypes <- ImportAdditionalGenotypes(opt_list$AdditionalGenotypesBed) |>
+            additionalGenotypesForGene(phenotype_list$phenotype_id)
     } else {
         additional_genotypes <- NULL
     } 

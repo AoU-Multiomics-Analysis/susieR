@@ -1,56 +1,67 @@
 # Core SuSiE fine-mapping helpers used by susie.R and the CV workflow.
 
-# Filter variants by per-ancestry MAF or by an explicit variant allowlist.
-filterMAF <- function(genotype_matrix,
-                      ancestry_df,
-                      MAF_threshold = 0,
-                      variant_list = NULL) {
-    # If no variant list is specified, compute MAFs from the dosage matrix per
-    # ancestry and keep variants passing in at least one non-admixed ancestry.
-    if (is.null(variant_list) && MAF_threshold > 0 && !is.null(ancestry_df))  {
-    message('Filtering genotype matrix using MAF from dataset per ancestry')
-    MAF_calculations_table <- genotype_matrix %>% 
-        t() %>% 
-        data.frame() %>% 
-        mutate(across(everything(),~case_when(. == -1 ~ NA,TRUE ~ .))) %>% 
-        tibble::rownames_to_column('research_id') %>%
-        mutate(research_id = as.numeric(research_id)) %>% 
-        left_join(ancestry_df,by = 'research_id') %>%
-        tibble::column_to_rownames('research_id') %>% 
-        filter(ancestry_pred_other != 'oth') %>% 
-        group_by(ancestry_pred_other) %>% 
-          summarize(
-            across(
-              everything(),
-              ~ sum(., na.rm = TRUE) / (sum(!is.na(.)) * 2)
-            ),
-            .groups = "drop"
-          ) 
-     MAF_calculations <- MAF_calculations_table  %>% 
-        pivot_longer(!ancestry_pred_other)   %>% 
-        mutate(value = case_when(value > .5 ~ 1 - value,TRUE ~ value)) %>% 
-        filter(value > MAF_threshold) %>% 
-        distinct(name) %>% 
-        pull(name)
-    filtered_genotype_matrix <- genotype_matrix[MAF_calculations,]
-    }else if (!is.null(variant_list)){
-        message('Filtering genotype matrix by external  variant set')
-        # Variant lists take precedence over MAF filtering.
-        variant_df <- ImportVariantList(variant_list)
-        genotype_df_variant_names <- data.frame(variants=rownames(genotype_matrix) ) %>% 
-                                            mutate(variants = str_replace(variants,'chrchr','chr')) %>% 
-                                            pull(variants)
-        rownames(genotype_matrix) <- genotype_df_variant_names
-        valid_variants <- intersect(rownames(genotype_matrix),variant_df)
-        filtered_genotype_matrix <- genotype_matrix[valid_variants,]
-    } else {
-        message('No filtering parameters supplied, returning original genotype matrix')
-        filtered_genotype_matrix <- genotype_matrix
-    }
-
-    return(filtered_genotype_matrix) 
+# Use the same filter decision for batch preparation, provenance and model fits.
+requiresAncestryMaf <- function(MAF_threshold, ancestry_df, variant_list) {
+  if (!is.numeric(MAF_threshold) || length(MAF_threshold) != 1L ||
+      !is.finite(MAF_threshold) || MAF_threshold < 0 || MAF_threshold > 0.5) {
+    stop("MAF must be one number from 0 to 0.5", call. = FALSE)
+  }
+  if (!is.null(variant_list) || MAF_threshold == 0) return(FALSE)
+  if (is.null(ancestry_df)) {
+    stop("A positive MAF requires Ancestry unless VariantList is supplied", call. = FALSE)
+  }
+  TRUE
 }
 
+# Filter variants by per-ancestry MAF or by an explicit variant allowlist.
+filterMAF <- function(genotype_matrix,
+                      ancestry_df = NULL,
+                      MAF_threshold = 0,
+                      variant_list = NULL) {
+  if (requiresAncestryMaf(MAF_threshold, ancestry_df, variant_list)) {
+    message("Filtering genotype matrix by ancestry MAF")
+    ancestry_ids <- as.character(ancestry_df$research_id)
+    .validatePgenSampleIds(ancestry_ids, "Ancestry sample IDs")
+    groups <- ancestry_df$ancestry_pred_other[match(colnames(genotype_matrix), ancestry_ids)]
+    eligible <- which(!is.na(groups) & groups != "oth")
+    if (!length(eligible)) stop("No genotype samples have an eligible ancestry", call. = FALSE)
+    # Process each ancestry by row position. Labels can repeat in a PGEN file.
+    keep <- rep(FALSE, nrow(genotype_matrix))
+    for (samples in split(eligible, groups[eligible], drop = TRUE)) {
+      calls <- genotype_matrix[, samples, drop = FALSE]
+      calls[calls == -1] <- NA_real_
+      frequency <- rowMeans(calls, na.rm = TRUE) / 2
+      maf <- pmin(frequency, 1 - frequency)
+      keep <- keep | (!is.na(maf) & maf > MAF_threshold)
+    }
+    return(genotype_matrix[keep, , drop = FALSE])
+  }
+  if (!is.null(variant_list)) {
+    message("Filtering genotype matrix by external variant set")
+    requested <- ImportVariantList(variant_list)
+    rownames(genotype_matrix) <- stringr::str_replace(rownames(genotype_matrix), "^chrchr", "chr")
+    return(genotype_matrix[rownames(genotype_matrix) %in% requested, , drop = FALSE])
+  }
+  message("No variant filtering parameters supplied")
+  genotype_matrix
+}
+
+# Ignore missing calls before counting observed ALT alleles in the fit cohort.
+filterObservedGenotypes <- function(mat, imputed = FALSE, additional_rows = 0L) {
+  if (!is.matrix(mat) || !is.numeric(mat)) {
+    stop("Genotypes must be a numeric matrix", call. = FALSE)
+  }
+  if (!imputed) mat[mat == -1] <- NA_real_
+  keep <- rowSums(round(mat), na.rm = TRUE) != 0
+  # Generic additional features can be signed or fractional. A zero sum
+  # does not imply that every observed value was zero.
+  if (additional_rows > 0L) {
+    extra <- nrow(mat) - additional_rows + seq_len(additional_rows)
+    keep[extra] <- rowSums(mat[extra, , drop = FALSE] != 0, na.rm = TRUE) > 0
+  }
+  if (!any(keep)) stop("No variant with alt alleles", call. = FALSE)
+  mat[keep, , drop = FALSE]
+}
 
 # Impute missing values (sentinel -1 or NA) with row means.
 impute_matrix_rowmean <- function(mat, missing_value = -1) {
@@ -309,14 +320,51 @@ residualizeWithCovariates <- function(adjustment, values, force_dense = FALSE,
       stop("Variant IDs must match the genotype columns")
     }
     flagged <- which(input_scale > 0 & residual_sd <= 1e-8 * input_scale)
-    adjustment$state$covariate_explained_variants <- tibble::tibble(
+    diagnostics <- tibble::tibble(
       variant_id = as.character(variant_ids[flagged]),
       input_scale = unname(input_scale[flagged]),
       residual_sd = unname(residual_sd[flagged]),
-      residual_sd_ratio = unname(residual_sd[flagged] / input_scale[flagged])
+      residual_sd_ratio = residual_sd / input_scale
     )
+    # Retain the physical column only when a flagged label is ambiguous.
+    # The diagnostic table keeps its four public columns.
+    if (length(flagged) && any(diagnostics$variant_id %in% variant_ids[duplicated(variant_ids)])) {
+      attr(diagnostics, "predictor_index") <- unname(flagged)
+    }
+    adjustment$state$covariate_explained_variants <- diagnostics
   }
   residuals
+}
+
+# Convert indices in a reusable genotype matrix to indices in this window.
+subsetCovariateDiagnostics <- function(diagnostics, variant_idx, variant_names) {
+  indices <- attr(diagnostics, "predictor_index", exact = TRUE)
+  if (is.null(indices)) {
+    return(dplyr::filter(diagnostics, .data$variant_id %in% .env$variant_names))
+  }
+  local <- match(indices, which(variant_idx))
+  keep <- !is.na(local)
+  selected <- diagnostics[keep, , drop = FALSE]
+  ambiguous <- any(keep) && any(selected$variant_id %in% variant_names[duplicated(variant_names)])
+  attr(selected, "predictor_index") <- if (ambiguous) local[keep]
+  selected
+}
+
+# eQTLUtils infers numbers from the Tabix header. Restore the literal sample
+# IDs in file order before ancestry matching or selection of fit samples.
+readDosageWindow <- function(chr, start, end, dosage_file) {
+  header <- scan(dosage_file, what = character(), nlines = 1L, sep = "\t",
+                 na.strings = character(), quote = "", quiet = TRUE)
+  samples <- header[-(1:4)]
+  .validatePgenSampleIds(samples, "Dosage sample IDs")
+  calls <- eQTLUtils::extractGenotypeMatrixFromDosage(
+    chr = chr, start = start, end = end, dosage_file = dosage_file
+  )
+  if (ncol(calls) != length(samples)) {
+    stop("Dosage sample IDs do not match the genotype matrix width", call. = FALSE)
+  }
+  colnames(calls) <- samples
+  calls
 }
 
 prepareReusableGenotype <- function(phenotype_ids,
@@ -360,11 +408,12 @@ prepareReusableGenotype <- function(phenotype_ids,
   )
   first_phenotype <- phenotype_ids[[1]]
   gene_vector <- eQTLUtils::extractPhentypeFromSE(first_phenotype, se, "counts")
-  sample_ids <- gene_vector$genotype_id
-  covariates_matrix <- cbind(covariates[sample_ids, ], 1)
+  sample_ids <- as.character(gene_vector$genotype_id)
+  .validatePgenSampleIds(sample_ids, "Phenotype genotype IDs")
+  covariates_matrix <- cbind(covariates[sample_ids, , drop = FALSE], 1)
   adjustment <- createCovariateAdjustment(covariates_matrix)
 
-  genotype_matrix <- eQTLUtils::extractGenotypeMatrixFromDosage(
+  genotype_matrix <- readDosageWindow(
     chr = merged_windows$chromosome,
     start = merged_windows$start,
     end = merged_windows$end,
@@ -373,21 +422,14 @@ prepareReusableGenotype <- function(phenotype_ids,
     filterMAF(ancestry_data, MAF_threshold = MAF, variant_list = variant_list)
 
   message("Subsetting reusable genotype matrix to individuals in the molecular data")
-  gt_matrix <- genotype_matrix[, sample_ids]
+  gt_matrix <- genotype_matrix[, sample_ids, drop = FALSE]
   rm(genotype_matrix)
   gc()
 
-  nonzero_idx <- which(rowSums(round(gt_matrix, 0), na.rm = TRUE) != 0)
-  if (length(nonzero_idx) == 0) {
-    stop("No variant with alt alleles")
-  }
-  gt_matrix <- gt_matrix[nonzero_idx, , drop = FALSE]
-  all_missing <- matrixStats::rowCounts(gt_matrix, value = NA_real_) +
-    matrixStats::rowCounts(gt_matrix, value = -1, na.rm = TRUE) == ncol(gt_matrix)
+  gt_matrix <- filterObservedGenotypes(gt_matrix)
   gt_matrix <- impute_matrix_rowmean(gt_matrix, missing_value = -1)
   variant_names <- rownames(gt_matrix)
   cohort_maf <- cohortMafFromDosages(gt_matrix)
-  cohort_maf[all_missing] <- NA_real_
 
   message("Standardizing reusable genotype matrix")
   gt_std <- standardize_rows(gt_matrix)
@@ -413,62 +455,16 @@ prepareReusableGenotype <- function(phenotype_ids,
   )
 }
 
-#MergeAdditionalGenotypes <- function(GenotypeMatrix,AdditionalGenotypes) {
-
-#GenotypeMatrixSampleList <- as.character(colnames(GenotypeMatrix))
-#AdditionalGenotypesSampleList <- as.character(colnames(AdditionalGenotypes))
-
-#GenotypeMatrixSubset <- GenotypeMatrix %>% 
-                            #data.frame() %>%
-                            #dplyr::rename_with(~str_remove(.,'^X')) %>% 
-                            #select(any_of(AdditionalGenotypesSampleList))
-#AdditionalGenotypesSubset <- AdditionalGenotypes %>% 
-                            #data.frame() %>% 
-                            #dplyr::rename_with(~str_remove(.,'^X')) %>% 
-                            #select(any_of(GenotypeMatrixSampleList))
-
-#MergedGenotypes <- bind_rows(GenotypeMatrixSubset,
-                             #AdditionalGenotypesSubset
-                            #) %>% 
-                    #data.matrix()
-#MergedGenotypes
-#}
-
-# Merge ordinary dosage data with optional additional genotype features while
-# preserving only samples shared by both matrices.
+# Keep literal sample IDs. Even a gene with no additional rows uses the
+# sample columns of the additional file to restrict the cohort.
 MergeAdditionalGenotypes <- function(GenotypeMatrix, AdditionalGenotypes) {
-  common_samples <- intersect(
-    str_remove(colnames(GenotypeMatrix), "^X"),
-    str_remove(colnames(AdditionalGenotypes), "^X")
-  )
-
-  if (length(common_samples) == 0) {
+  .validatePgenSampleIds(colnames(GenotypeMatrix), "Genotype sample IDs")
+  .validatePgenSampleIds(colnames(AdditionalGenotypes), "Additional genotype sample IDs")
+  common <- intersect(colnames(GenotypeMatrix), colnames(AdditionalGenotypes))
+  if (!length(common)) {
     stop("No overlapping samples between GenotypeMatrix and AdditionalGenotypes")
   }
-
-  gt_var_ids  <- rownames(GenotypeMatrix)
-  add_var_ids <- rownames(AdditionalGenotypes)
-
-  GenotypeMatrixSubset <- GenotypeMatrix %>%
-    data.frame(check.names = FALSE) %>%
-    dplyr::rename_with(~str_remove(., "^X")) %>%
-    dplyr::select(all_of(common_samples))
-
-  AdditionalGenotypesSubset <- AdditionalGenotypes %>%
-    data.frame(check.names = FALSE) %>%
-    dplyr::rename_with(~str_remove(., "^X")) %>%
-    dplyr::select(all_of(common_samples))
-
-  rownames(GenotypeMatrixSubset) <- gt_var_ids
-  rownames(AdditionalGenotypesSubset) <- add_var_ids
-
-  MergedGenotypes <- dplyr::bind_rows(
-    GenotypeMatrixSubset,
-    AdditionalGenotypesSubset
-  ) %>%
-    data.matrix()
-
-  return(MergedGenotypes)
+  rbind(GenotypeMatrix[, common, drop = FALSE], AdditionalGenotypes[, common, drop = FALSE])
 }
 
 # Keep the original model settings and calculate marginal scores after fitting.
@@ -597,8 +593,9 @@ finemapPhenotype <- function(phenotype_id, se, genotype_file, covariates, cis_di
         requested_window_start = phenotype_start,
         requested_window_end = phenotype_end
       )
-      explained_variants <- reusable_genotype$covariate_explained_variants %>%
-        dplyr::filter(variant_id %in% variant_names)
+      explained_variants <- subsetCovariateDiagnostics(
+        reusable_genotype$covariate_explained_variants, variant_idx, variant_names
+      )
       fitted <- timed_fit(gt_hat, expression_vector, legacy = reusable_genotype$dense,
                               covariate_explained_variants = explained_variants)
       fitted$variant_id = variant_names
@@ -607,71 +604,46 @@ finemapPhenotype <- function(phenotype_id, se, genotype_file, covariates, cis_di
     }
   }
 
-  # Align covariates to phenotype sample order and add an intercept column.
-  covariates_matrix = cbind(covariates[gene_vector$genotype_id,], 1)
   phenotype_start <- gene_meta$phenotype_pos - cis_distance
   phenotype_end <- gene_meta$phenotype_pos + cis_distance
-  
   if (is.character(genotype_file)) {
-  #Import genotype matrix
-  message('Loading Genotype Matrix')
-  genotype_matrix = eQTLUtils::extractGenotypeMatrixFromDosage(
-    chr = gene_meta$chromosome, 
-    start = phenotype_start,
-    end = phenotype_end,
-    dosage_file = genotype_file) %>% 
-    filterMAF(ancestry_data,MAF_threshold = MAF,variant_list = variant_list) 
-   } else {
-    message('Using pre-loaded genotype matrix')
+    message("Loading genotype matrix")
+    genotype_matrix <- readDosageWindow(
+      chr = gene_meta$chromosome, start = phenotype_start, end = phenotype_end,
+      dosage_file = genotype_file
+    ) %>%
+      filterMAF(ancestry_data, MAF_threshold = MAF, variant_list = variant_list)
+  } else {
+    message("Using pre-loaded genotype matrix")
     genotype_matrix <- genotype_file
-    }
-  # Residualize expression with the same covariates and intercept.
-  message('Residualizing gene expression')
+  }
+
+  # Rank normalization uses the original phenotype cohort. Fit both
+  # regressions on the same retained individuals in phenotype order.
+  if (!is.null(additional_genotypes)) {
+    message("Merging with additional genotypes")
+    genotype_matrix <- MergeAdditionalGenotypes(genotype_matrix, additional_genotypes)
+    gene_vector <- dplyr::filter(gene_vector, genotype_id %in% colnames(genotype_matrix))
+    if (!nrow(gene_vector)) stop("No overlapping genotype and phenotype samples")
+  }
+  sample_ids <- as.character(gene_vector$genotype_id)
+  .validatePgenSampleIds(sample_ids, "Phenotype genotype IDs")
+  message("Subsetting genotype matrix to ", length(sample_ids), " phenotype samples")
+  gt_matrix <- genotype_matrix[, sample_ids, drop = FALSE]
+  rm(genotype_matrix)
+  covariates_matrix <- cbind(covariates[sample_ids, , drop = FALSE], 1)
+  if (!identical(colnames(gt_matrix), sample_ids) ||
+      !identical(rownames(covariates_matrix), sample_ids)) {
+    stop("Genotypes and covariates must match the phenotype sample IDs", call. = FALSE)
+  }
+  message("Residualizing gene expression")
   adjustment <- createCovariateAdjustment(covariates_matrix)
   expression_values <- gene_vector$phenotype_value_std
   expression_vector <- residualizeWithCovariates(adjustment, expression_values)
-  names(expression_vector) = gene_vector$genotype_id
-
-  if (!is.null(additional_genotypes)) {
-   message('Merging with provided additional genotypes')
-   genotype_matrix <- MergeAdditionalGenotypes(genotype_matrix,additional_genotypes)
-   message('Subsetting to samples in the additional genotype file')
-   merged_samples <- colnames(genotype_matrix)
-   intersecting_samples <- intersect(merged_samples,as.character(names(expression_vector)))
-
-   expression_vector <-  expression_vector[intersecting_samples, , drop = FALSE]
-   names(expression_vector) <- rownames(expression_vector)
-   covariates_matrix = covariates_matrix[names(expression_vector),]
-   adjustment <- createCovariateAdjustment(covariates_matrix)
-   subset_gene_vector <- gene_vector %>% filter(genotype_id %in% intersecting_samples)
-   expression_values <- subset_gene_vector$phenotype_value_std
-   expression_vector <- residualizeWithCovariates(adjustment, expression_values)
-   names(expression_vector) <- subset_gene_vector$genotype_id  
-  }
-
-
-  # Restrict genotype columns to the samples present in molecular data.
-  message('Subsetting genotype matrix to individuals in the molecular data')
-  gt_matrix = genotype_matrix[,names(expression_vector)]
-  rm(genotype_matrix)
+  names(expression_vector) <- sample_ids
   gc()
- # #Exclude variants with no alternative alleles
-  #message('Filtering variants with no alt alleles')
-  #gt_matrix = gt_matrix[rowSums(round(gt_matrix,0), na.rm = TRUE) != 0,]
-    
-  #message('Replacing missing genotypes ')
-  ##Replace missing values with row means
-  #gt_matrix = t(gt_matrix) %>% zoo::na.aggregate() %>% t()
-
-  ##Standardise genotypes
-  #message('Standardizing genotypes')
-  #gt_std = t(gt_matrix - apply(gt_matrix, 1, mean))
-  #gt_hat = hat %*% gt_std
- # subset genotype matrix to individuals that are in expression_vector
-  # Exclude variants with no alt alleles
-  nonzero_idx <- which(rowSums(round(gt_matrix,0), na.rm = TRUE) != 0)
-  if (length(nonzero_idx) == 0) stop("No variant with alt alleles")
-  gt_matrix <- gt_matrix[nonzero_idx, , drop = FALSE]
+  gt_matrix <- filterObservedGenotypes(gt_matrix, imputed = genotypes_imputed,
+    additional_rows = if (is.null(additional_genotypes)) 0L else nrow(additional_genotypes))
   if (isTRUE(getOption("susier.memory_debug", FALSE))) {
     message("DEBUG: before imputation (local objects and sizes):")
     debug_list_locals(environment(), top_n = 100)
@@ -681,10 +653,6 @@ finemapPhenotype <- function(phenotype_id, se, genotype_file, covariates, cis_di
   }
   # Impute missing values using row means and keep variant IDs before matrix
   # operations drop or reorder row names.
-  all_missing <- if (genotypes_imputed) rep(FALSE, nrow(gt_matrix)) else {
-    matrixStats::rowCounts(gt_matrix, value = NA_real_) +
-      matrixStats::rowCounts(gt_matrix, value = -1, na.rm = TRUE) == ncol(gt_matrix)
-  }
   if (!genotypes_imputed) {
     gt_matrix <- if (is.null(genotype_imputer)) {
       impute_matrix_rowmean(gt_matrix, missing_value = -1)
@@ -697,9 +665,6 @@ finemapPhenotype <- function(phenotype_id, se, genotype_file, covariates, cis_di
   }
   variant_names <- rownames(gt_matrix)
   cohort_maf <- cohortMafFromDosages(gt_matrix)
-  # The native imputer removes entirely missing rows. The R imputer keeps
-  # zero-filled rows, whose observed frequency must remain unknown.
-  if (length(all_missing) == nrow(gt_matrix)) cohort_maf[all_missing] <- NA_real_
   reportVariantDirectionCounts(
     variant_names,
     gene_meta,
@@ -753,6 +718,18 @@ finemapPhenotype <- function(phenotype_id, se, genotype_file, covariates, cis_di
   return(fitted)
 }
 
+# SuSiE limits the number of effects to the number of predictors. Pad only
+# the exported columns so missing effects cannot change any fitted statistic.
+susieEffectColumns <- function(effects, prefix) {
+  values <- t(effects)
+  missing <- 10L - ncol(values)
+  if (missing > 0L) {
+    values <- cbind(values, matrix(NA_real_, nrow = nrow(values), ncol = missing))
+  }
+  colnames(values) <- paste0(prefix, seq_len(ncol(values)))
+  values
+}
+
 # Convert a susieR fitted object into output tables for credible sets, variants,
 # and per-effect log-Bayes factors.
 extractResults <- function(susie_object){
@@ -762,10 +739,15 @@ extractResults <- function(susie_object){
   } else {
     as.double(susie_object$phenotype_residual_SD)
   }
-  flagged_variant_ids <- if (is.null(susie_object$covariate_explained_variants)) {
-    character()
-  } else {
-    susie_object$covariate_explained_variants$variant_id
+  diagnostics <- susie_object$covariate_explained_variants
+  flagged <- attr(diagnostics, "predictor_index", exact = TRUE)
+  if (is.null(flagged) && length(diagnostics$variant_id)) {
+    flagged <- which(susie_object$variant_id %in% diagnostics$variant_id)
+    if (anyDuplicated(susie_object$variant_id[flagged])) {
+      warning("This fit has repeated diagnostic labels without predictor indices. ",
+              "All matching predictors receive the flag. Refit to distinguish them.",
+              call. = FALSE)
+    }
   }
   cs_list = list()
   susie_object$sets$purity = dplyr::as_tibble(susie_object$sets$purity) %>%
@@ -781,7 +763,7 @@ extractResults <- function(susie_object){
     cs_variants = credible_sets[[index]]
     cs_id = susie_object$sets$cs_index[[index]]
     susie_object$sets$purity$has_covariate_explained_variant[index] <-
-      any(susie_object$variant_id[cs_variants] %in% flagged_variant_ids)
+      any(cs_variants %in% flagged)
 
     is_overlapped = any(cs_variants %in% added_variants)
     susie_object$sets$purity$overlapped[index] = is_overlapped
@@ -817,21 +799,14 @@ extractResults <- function(susie_object){
   mean_vec = susieR::susie_get_posterior_mean(susie_object)
   sd_vec = susieR::susie_get_posterior_sd(susie_object)
   
-  #Extract matrices
-  alpha_mat = t(susie_object$alpha)
-  colnames(alpha_mat) = paste0("alpha", seq_len(ncol(alpha_mat)))
-  
-  mu_mat = t(susie_object$mu)
-  colnames(mu_mat) = paste0("mu_", seq_len(ncol(mu_mat)))
-  
-  mu2_mat = t(susie_object$mu2)
-  colnames(mu2_mat) = paste0("mu2_", seq_len(ncol(mu2_mat)))
-  
-  lbf_variable_mat = t(susie_object$lbf_variable)
-  colnames(lbf_variable_mat) = paste0("lbf_variable", seq_len(ncol(lbf_variable_mat)))
+  alpha_mat <- susieEffectColumns(susie_object$alpha, "alpha")
+  mu_mat <- susieEffectColumns(susie_object$mu, "mu_")
+  mu2_mat <- susieEffectColumns(susie_object$mu2, "mu2_")
+  lbf_variable_mat <- susieEffectColumns(susie_object$lbf_variable, "lbf_variable")
+
   # Preserve the native variant PIP, including the fit's own prior threshold.
   # A credible-set assignment does not restrict the effects used in this PIP.
-  posterior_df = dplyr::tibble(variant_id = rownames(alpha_mat), 
+  posterior_df = dplyr::tibble(variant_id = rownames(alpha_mat),
                                .predictor_index = seq_len(nrow(alpha_mat)),
                                pip = susie_object$pip,
                                z = susie_object$z[,1],
@@ -843,7 +818,7 @@ extractResults <- function(susie_object){
   lbf_df = dplyr::tibble(variant_id = rownames(lbf_variable_mat)) %>%
     dplyr::bind_cols(dplyr::as_tibble(lbf_variable_mat))
 
-  if(nrow(df) > 0 && nrow(purity_df) > 0 && ncol(lbf_df) > 10){ #ncol(lbf_df) <= 10 only if the number of variants in the region is < 10
+  if (nrow(df) > 0 && nrow(purity_df) > 0) {
     cs_df = purity_df
     # Variant labels can repeat across physical predictors. Native CS members
     # use predictor column indices, so keep these indices until after the join.

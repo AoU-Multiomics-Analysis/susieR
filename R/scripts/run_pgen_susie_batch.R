@@ -15,17 +15,6 @@ for (filename in pipeline_function_files) {
   source(file.path(functions_dir, filename))
 }
 
-additionalGenotypesForGene <- function(additional_table, phenotype_ids) {
-  if (is.null(additional_table)) return(NULL)
-  # Use the old per-gene loader conversion. Keep source row/sample order and
-  # missing codes, including the sample columns when there are no feature rows.
-  additional_table |>
-    dplyr::filter(.data$phenotype_id %in% phenotype_ids) |>
-    dplyr::select(-2, -3) |>
-    tibble::column_to_rownames("variant_id") |>
-    data.matrix()
-}
-
 readPgenBatchQcReport <- function(path, inputs, mac = 0, pgen_sample_count = NULL, report = NULL) {
   if (is.null(path) && is.null(report)) return(NULL)
   if (mac > 0) {
@@ -107,6 +96,7 @@ readPgenBatchQcReport <- function(path, inputs, mac = 0, pgen_sample_count = NUL
 
 makePgenBatchProvenance <- function(opt, batch_id, batch_files, plink_version,
                                   pgen_sample_count = NULL, threading = NULL, reader = NULL, worklist = NULL) {
+  use_ancestry_maf <- requiresAncestryMaf(opt$maf, opt$ancestry, opt$variant_list)
   # Cache by local path across roles. Hash scientific inputs and extracted files
   # once per batch, before the gene loop; never hash a chromosome for each gene.
   hashes <- new.env(parent = emptyenv())
@@ -141,7 +131,7 @@ makePgenBatchProvenance <- function(opt, batch_id, batch_files, plink_version,
   if (min_call_rate > 0) filter_modes <- c(filter_modes, "call_rate")
   if (!is.null(opt$variant_list)) {
     filter_modes <- c(filter_modes, "variant_list")
-  } else if (!is.null(opt$ancestry) && opt$maf > 0) {
+  } else if (use_ancestry_maf) {
     filter_modes <- c(filter_modes, "ancestry_maf")
   }
   filter_mode <- if (length(filter_modes)) paste(filter_modes, collapse = "+") else "none"
@@ -294,10 +284,10 @@ runPgenSusieBatch <- function(opt) {
     stop("Set --mac to 0 with --prepared-batch-manifest; do not repeat the genotype filter", call. = FALSE)
   }
   if (!valid_integer(opt$cis_distance, 0) || !valid_integer(opt$base_seed, 0) ||
-      !valid_integer(opt$plink_memory_mb, 64) ||
-      length(opt$maf) != 1L || !is.finite(opt$maf) || opt$maf < 0 || opt$maf > 0.5) {
-    stop("Invalid cis distance, seed, PLINK memory or MAF", call. = FALSE)
+      !valid_integer(opt$plink_memory_mb, 64)) {
+    stop("Invalid cis distance, seed or PLINK memory", call. = FALSE)
   }
+  use_ancestry_maf <- requiresAncestryMaf(opt$maf, opt$ancestry, opt$variant_list)
   worklist <- readPgenPreparationWorklist(opt$worklist, opt$cis_distance)
   batch_id <- worklist$batch_id[[1L]]
   message("[BATCH] START ", batch_id, "; genes=", dplyr::n_distinct(worklist$gene_id),
@@ -429,8 +419,7 @@ runPgenSusieBatch <- function(opt) {
   cache_restrictions <- c(
     if (!is.null(additional_table)) "additional genotypes require per-feature preparation",
     if (!is.null(data$variant_list)) "variant-list filtering uses the per-feature path",
-    if (is.null(data$variant_list) && !is.null(data$AncestryDf) && data$MAF_threshold > 0)
-      "ancestry MAF requires raw full-cohort calls"
+    if (use_ancestry_maf) "ancestry MAF requires raw full-cohort calls"
   )
   execution_worklist <- pgenBatchExecutionWorklist(worklist)
   cache_plan <- planPgenGenotypeCache(reader, execution_worklist, analysis_samples,

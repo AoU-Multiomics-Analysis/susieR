@@ -254,6 +254,9 @@ run_pipeline_checks <- function() {
     "--output-dir", file.path(directory, "invalid_samples")), "cloud_samples", "localization error")
   additional_pair <- run_layout(2L, "NA", additional_bed)
   additional_single <- run_layout(1L, "NA", additional_bed)
+  additional_minus <- run_layout(2L, "-1", additional_bed)
+  stopifnot("Missing code must not change merged fits" =
+    identical(additional_pair$fits, additional_minus$fits))
   stopifnot("Additional features must not depend on batch size" =
     identical(additional_pair$fits, additional_single$fits))
   stopifnot("The gene-owned chr2 feature must reach the aggregated credible-set summary" =
